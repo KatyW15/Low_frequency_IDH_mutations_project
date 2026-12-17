@@ -1,0 +1,707 @@
+---
+title: "SBS96_QC"
+date: "2026-10-07"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+Single base substitution (SBS96) mutational profiles for the full Oncozoom panel
+LoFreq calls, as a QC step - looking for base change bias (overall and at specific
+sites) to get an idea of the background mutational/error level of the assay.
+
+Input is the unfiltered panel vcfs (vcf_files/Oncozoom_panel), not the filtered set
+used for the report figures - ~99% of these calls are <1% VAF, so the profiles here
+are dominated by background (sequencing/PCR/FFPE-type error) rather than tumor
+mutations. That's intentional for this QC.
+
+Caveat: an amplicon panel only covers a small, non-random slice of the genome, so raw
+counts per trinucleotide context partly reflect how often each context occurs in the
+panel. The optional "panel opportunity" chunk at the end corrects for that if the
+panel bed is available locally. Cosine similarities to COSMIC signatures are given as
+a rough guide only - those signatures are defined on whole genome/exome data.
+
+Outputs go to SBS96_plots/
+
+## setup
+```{r setup}
+#BiocManager::install(c("MutationalPatterns", "BSgenome.Hsapiens.UCSC.hg38"))
+library(MutationalPatterns)
+library(BSgenome.Hsapiens.UCSC.hg38)
+library(GenomicRanges)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# paths in this notebook are relative to the project root (same as
+# report_figures.Rmd) - when knitting, knitr would otherwise use scripts/generating_figures/
+if (basename(getwd()) == "generating_figures") knitr::opts_knit$set(root.dir = "../..")
+
+ref_genome <- "BSgenome.Hsapiens.UCSC.hg38"
+
+vcf_dir <- "vcf_files/Oncozoom_panel"
+maf_dir <- "maf_files/Oncozoom_panel"   # only used to add gene names to the recurrent site table
+out_dir <- "SBS96_plots"
+# samtools bedcov output per sample (QC_coverage.sbatch) - the panel bed's columns plus
+# summed per-base depth (col 7) and read count (col 8) for each of the 601 amplicons.
+# Used as the denominator (bases sequenced) for the background rate section
+coverage_dir <- "QC/coverage"
+# panel target regions for the opportunity normalization at the end - the coverage beds
+# carry the full panel bed's coordinates, so any one of them works
+panel_bed <- list.files(coverage_dir, pattern = "_coverage\\.bed$", full.names = TRUE)[1]
+
+# calls below this VAF count as background for the rate estimates (the 1-5% bin still
+# holds some real sub-clonal calls, e.g. IDH, so it's left out by default)
+background_max_vaf <- 0.01
+
+# VAF bins for splitting background from (likely) real/germline calls
+vaf_breaks <- c(0, 0.005, 0.01, 0.05, 0.35, 1)
+vaf_labels <- c("<0.5%", "0.5-1%", "1-5%", "5-35%", ">=35%")
+
+# a site has to be called in at least this many samples to count as recurrent
+min_recurrent_samples <- 5
+
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+## read vcfs
+LoFreq vcfs here have no FORMAT/sample columns - VAF is INFO/AF. Parsing them directly
+rather than via read_vcfs_as_granges() so AF comes along with each call.
+No strand bias analysis here: read pairs were merged during QC so nearly every read
+maps to +, and the INFO/DP4 strand counts aren't meaningful.
+```{r read vcfs}
+vcf_files <- list.files(vcf_dir, pattern = "\\.vcf$", full.names = TRUE)
+
+info_field <- function(info, key) {
+  sub(paste0(".*(^|;)", key, "=([^;]*).*"), "\\2", info)
+}
+
+read_lofreq_vcf <- function(f) {
+  v <- read.delim(f, comment.char = "#", header = FALSE, stringsAsFactors = FALSE,
+                  col.names = c("CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"))
+  v %>%
+    mutate(File_ID = sub("_S[0-9]+_L[0-9]+\\.vcf$", "", basename(f)),
+           DP = as.numeric(info_field(INFO, "DP")),
+           AF = as.numeric(info_field(INFO, "AF"))) %>%
+    select(-ID, -INFO)
+}
+
+calls <- bind_rows(lapply(vcf_files, read_lofreq_vcf))
+
+# SNVs only, PASS only (currently every call is PASS, but don't rely on that)
+snvs <- calls %>%
+  filter(FILTER == "PASS", nchar(REF) == 1, nchar(ALT) == 1) %>%
+  mutate(VAF_bin = cut(AF, breaks = vaf_breaks, labels = vaf_labels, include.lowest = TRUE))
+
+# human-readable sample names, in the same display order as the report figures
+sample_key <- read.delim("sample_key.txt", sep = "\t", stringsAsFactors = FALSE)
+names(sample_key) <- c("Sample_Name", "File_ID")
+sample_key$File_ID <- trimws(sample_key$File_ID)
+sample_order <- c(paste0("CA", 1:20), "SA1", "SA2", "SCH1", "SCH2", "LCH1", "AVM1", "VM1")
+sample_order <- c(intersect(sample_order, sample_key$Sample_Name),
+                  setdiff(sample_key$Sample_Name, sample_order))
+
+snvs <- snvs %>%
+  mutate(Sample = sample_key$Sample_Name[match(File_ID, sample_key$File_ID)])
+if (any(is.na(snvs$Sample))) {
+  warning("no sample_key entry for: ", paste(unique(snvs$File_ID[is.na(snvs$Sample)]), collapse = ", "))
+  snvs$Sample[is.na(snvs$Sample)] <- snvs$File_ID[is.na(snvs$Sample)]
+}
+snvs$Sample <- factor(snvs$Sample, levels = intersect(sample_order, unique(snvs$Sample)))
+
+snvs %>% count(VAF_bin)
+snvs %>% count(Sample) %>% arrange(Sample)
+```
+
+## build 96-context matrices
+```{r mutation matrices}
+# GRanges in the shape MutationalPatterns expects (REF/ALT metadata columns, UCSC
+# chromosome names matching the BSgenome)
+to_granges <- function(df) {
+  gr <- GRanges(df$CHROM, IRanges(df$POS, width = 1))
+  gr$REF <- Biostrings::DNAStringSet(df$REF)
+  gr$ALT <- Biostrings::DNAStringSetList(as.list(df$ALT))
+  GenomeInfoDb::seqlevelsStyle(gr) <- "UCSC"
+  GenomeInfoDb::genome(gr) <- "hg38"
+  gr
+}
+
+grl_by <- function(df, group_col) {
+  split_df <- split(df, df[[group_col]], drop = TRUE)
+  GRangesList(lapply(split_df, to_granges))
+}
+
+# per sample
+mut_mat_sample <- mut_matrix(grl_by(snvs, "Sample"), ref_genome = ref_genome)
+# per VAF bin, pooled across the cohort
+mut_mat_vaf <- mut_matrix(grl_by(snvs, "VAF_bin"), ref_genome = ref_genome)
+# whole cohort pooled
+mut_mat_pooled <- matrix(rowSums(mut_mat_sample), dimnames = list(rownames(mut_mat_sample), "All samples"))
+
+# context of every individual call, for the site-level tables below
+snvs$context <- type_context(to_granges(snvs), ref_genome)$context
+snvs$sub_type <- mut_type(to_granges(snvs))   # strand-collapsed, e.g. C>T
+snvs$sbs96 <- paste0(substr(snvs$context, 1, 1), "[", snvs$sub_type, "]", substr(snvs$context, 3, 3))
+
+write.table(mut_mat_sample, file.path(out_dir, "SBS96_counts_by_sample.tsv"), sep = "\t", quote = FALSE, col.names = NA)
+write.table(mut_mat_vaf, file.path(out_dir, "SBS96_counts_by_VAF_bin.tsv"), sep = "\t", quote = FALSE, col.names = NA)
+```
+
+## pooled and VAF-binned profiles
+The <0.5% / 0.5-1% bins are essentially the assay background; >=35% is mostly germline
+SNPs. If the low-VAF bins share a profile that the high-VAF bins don't, that's the
+background error signature.
+```{r pooled profiles}
+n_label <- function(m) paste0(colnames(m), " (n=", format(colSums(m), big.mark = ","), ")")
+
+# wrapper around plot_96_profile(): it needs a fixed ymax and always plots relative
+# contribution, so set ymax from the data and optionally swap in raw counts
+# ymax is in the plotted units (relative contribution, or counts if counts = TRUE);
+# free_y gives each profile (row) its own y-axis instead of a shared one
+plot_sbs96 <- function(m, counts = FALSE, ymax = NULL, free_y = FALSE) {
+  rel <- sweep(m, 2, colSums(m), "/")
+  ymax_rel <- if (!counts && !is.null(ymax)) ymax else max(rel) * 1.05
+  p <- plot_96_profile(m, condensed = TRUE, ymax = ymax_rel) +
+    scale_y_continuous(breaks = scales::breaks_pretty(4))
+  if (counts) {
+    p$data$freq <- p$data$freq * rep(colSums(m), times = nrow(m))
+    if (is.null(ymax)) ymax <- max(m) * 1.05
+    p <- suppressMessages(p + coord_cartesian(ylim = c(0, ymax))) + ylab("Number of SNVs")
+  }
+  if (free_y) {
+    p <- suppressMessages(p + facet_grid(sample ~ substitution, scales = "free_y") + coord_cartesian())
+  }
+  p
+}
+
+pooled <- mut_mat_pooled; colnames(pooled) <- n_label(pooled)
+p_pooled <- plot_sbs96(pooled) + ggtitle("Oncozoom panel SNVs, all samples pooled")
+p_pooled
+ggsave(file.path(out_dir, "SBS96_pooled.pdf"), p_pooled, width = 10, height = 3, units = "in")
+
+# pooled absolute counts too - relative contribution hides how much each channel is
+p_pooled_counts <- plot_sbs96(mut_mat_pooled, counts = TRUE) +
+  ggtitle("Oncozoom panel SNVs, all samples pooled (counts)")
+p_pooled_counts
+ggsave(file.path(out_dir, "SBS96_pooled_counts.pdf"), p_pooled_counts, width = 10, height = 3, units = "in")
+
+vaf_mat <- mut_mat_vaf; colnames(vaf_mat) <- n_label(vaf_mat)
+p_vaf <- plot_sbs96(vaf_mat) + ggtitle("SBS96 by VAF bin (all samples pooled)")
+p_vaf
+ggsave(file.path(out_dir, "SBS96_by_VAF_bin.pdf"), p_vaf, width = 10, height = 2 * ncol(vaf_mat), units = "in")
+
+p_spec_vaf <- plot_spectrum(mut_type_occurrences(grl_by(snvs, "VAF_bin"), ref_genome), CT = TRUE, by = levels(droplevels(snvs$VAF_bin)), legend = TRUE) +
+  ggtitle("6-class spectrum by VAF bin")
+p_spec_vaf
+ggsave(file.path(out_dir, "spectrum_by_VAF_bin.pdf"), p_spec_vaf, width = 10, height = 4, units = "in")
+```
+
+## per-sample profiles
+```{r per-sample profiles}
+samp_mat <- mut_mat_sample; colnames(samp_mat) <- n_label(samp_mat)
+
+# 27 samples doesn't fit on one page - 9 per page, shared y-axis so samples compare
+samples_per_page <- 9
+pages <- split(seq_len(ncol(samp_mat)), ceiling(seq_len(ncol(samp_mat)) / samples_per_page))
+ymax_rel <- max(sweep(samp_mat, 2, colSums(samp_mat), "/")) * 1.05
+
+pdf(file.path(out_dir, "SBS96_by_sample.pdf"), width = 10, height = 1.6 * samples_per_page + 1)
+for (idx in pages) {
+  print(plot_sbs96(samp_mat[, idx, drop = FALSE], ymax = ymax_rel))
+}
+dev.off()
+
+# same, as SNV counts - once with one y-axis shared by every sample (absolute
+# comparison) and once with each sample on its own y-axis (so low-count samples like
+# CA8/CA9 aren't flattened). Counts scale with depth as well as damage - see the
+# background rate sections for depth-normalized rates
+ymax_count <- max(mut_mat_sample) * 1.05
+
+pdf(file.path(out_dir, "SBS96_by_sample_counts.pdf"), width = 10, height = 1.6 * samples_per_page + 1)
+for (idx in pages) {
+  print(plot_sbs96(samp_mat[, idx, drop = FALSE], counts = TRUE, ymax = ymax_count) +
+          ggtitle("SNV counts per context (shared y-axis)"))
+}
+dev.off()
+
+pdf(file.path(out_dir, "SBS96_by_sample_counts_own_scale.pdf"), width = 10, height = 1.6 * samples_per_page + 1)
+for (idx in pages) {
+  print(plot_sbs96(samp_mat[, idx, drop = FALSE], counts = TRUE, free_y = TRUE) +
+          ggtitle("SNV counts per context (y-axis per sample)"))
+}
+dev.off()
+
+# 6-class spectrum per sample, as stacked bars - easier to scan for outlier samples
+# than 27 profiles
+spec_df <- snvs %>%
+  count(Sample, sub_type) %>%
+  group_by(Sample) %>% mutate(frac = n / sum(n)) %>% ungroup()
+
+p_spec_sample <- ggplot(spec_df, aes(x = Sample, y = frac, fill = sub_type)) +
+  geom_col(width = 0.85) +
+  scale_fill_manual(values = c("C>A" = "#2EBAED", "C>G" = "#000000", "C>T" = "#DE1C14",
+                               "T>A" = "#D4D2D2", "T>C" = "#ADCC54", "T>G" = "#F0D0CE")) +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = NULL, y = "Fraction of SNVs", fill = "Substitution") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p_spec_sample
+ggsave(file.path(out_dir, "spectrum_by_sample.pdf"), p_spec_sample, width = 9, height = 4, units = "in")
+
+# which samples look unlike the rest - cosine similarity of each sample to the pooled
+# profile of all the *other* samples
+loo_cos <- sapply(seq_len(ncol(mut_mat_sample)), function(i) {
+  cos_sim(mut_mat_sample[, i], rowSums(mut_mat_sample[, -i, drop = FALSE]))
+})
+sample_similarity <- data.frame(Sample = colnames(mut_mat_sample),
+                                n_SNVs = colSums(mut_mat_sample),
+                                cos_sim_to_rest = round(loo_cos, 3)) %>%
+  arrange(cos_sim_to_rest)
+sample_similarity
+write.table(sample_similarity, file.path(out_dir, "sample_cosine_similarity_to_rest.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+
+cos_mat <- cos_sim_matrix(mut_mat_sample, mut_mat_sample)
+p_cos <- plot_cosine_heatmap(cos_mat, cluster_rows = TRUE, cluster_cols = TRUE, plot_values = FALSE)
+p_cos
+ggsave(file.path(out_dir, "sample_cosine_similarity_heatmap.pdf"), p_cos, width = 8, height = 7, units = "in")
+```
+
+## recurrent sites
+Base change bias at specific positions: the same SNV called in many samples at low VAF
+is a strong sign of a site-specific artifact (or, less likely, a real hotspot).
+```{r recurrent sites}
+# gene names from the VEP mafs for the same calls
+maf_genes <- bind_rows(lapply(list.files(maf_dir, pattern = "\\.maf$", full.names = TRUE), function(f) {
+  read.delim(f, comment.char = "#", stringsAsFactors = FALSE, quote = "") %>%
+    select(Hugo_Symbol, Chromosome, Start_Position, Reference_Allele, Tumor_Seq_Allele2, HGVSp_Short)
+})) %>%
+  distinct(Chromosome, Start_Position, Reference_Allele, Tumor_Seq_Allele2, .keep_all = TRUE)
+
+recurrent_sites <- snvs %>%
+  group_by(CHROM, POS, REF, ALT, sub_type, sbs96) %>%
+  summarise(n_samples = n_distinct(Sample),
+            median_VAF = median(AF), max_VAF = max(AF),
+            median_DP = median(DP),
+            samples = paste(sort(as.character(unique(Sample))), collapse = ","),
+            .groups = "drop") %>%
+  left_join(maf_genes, by = c("CHROM" = "Chromosome", "POS" = "Start_Position",
+                              "REF" = "Reference_Allele", "ALT" = "Tumor_Seq_Allele2")) %>%
+  arrange(desc(n_samples), desc(median_VAF))
+
+# how many sites recur at each level - a long tail of sites seen in most samples
+# means site-specific background
+recurrent_sites %>% count(n_samples, name = "n_sites")
+
+recurrent_out <- recurrent_sites %>% filter(n_samples >= min_recurrent_samples)
+write.table(recurrent_out, file.path(out_dir, "recurrent_SNV_sites.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+
+# SBS96 profile of the recurrent sites (each site counted once) vs non-recurrent calls -
+# if they differ, the recurrent sites carry their own bias
+site_mat <- mut_matrix(GRangesList(
+  recurrent = to_granges(recurrent_sites %>% filter(n_samples >= min_recurrent_samples)),
+  non_recurrent = to_granges(recurrent_sites %>% filter(n_samples == 1))
+), ref_genome = ref_genome)
+colnames(site_mat) <- c(paste0("Sites in >=", min_recurrent_samples, " samples"), "Sites in 1 sample") %>%
+  paste0(" (n=", format(colSums(site_mat), big.mark = ","), ")")
+p_sites <- plot_sbs96(site_mat) + ggtitle("Unique sites, recurrent vs private")
+p_sites
+ggsave(file.path(out_dir, "SBS96_recurrent_vs_private_sites.pdf"), p_sites, width = 10, height = 4, units = "in")
+
+# VAF heatmap of the top recurrent low-VAF sites (excluding likely germline >=35%)
+top_sites <- recurrent_sites %>%
+  filter(max_VAF < 0.35) %>%
+  slice_head(n = 40) %>%
+  mutate(site = paste0(coalesce(Hugo_Symbol, CHROM), " ", POS, " ", REF, ">", ALT))
+
+heat_df <- snvs %>%
+  inner_join(top_sites %>% select(CHROM, POS, REF, ALT, site), by = c("CHROM", "POS", "REF", "ALT")) %>%
+  mutate(site = factor(site, levels = rev(top_sites$site))) %>%
+  complete(site, Sample)
+
+p_sites_heat <- ggplot(heat_df, aes(x = Sample, y = site, fill = AF * 100)) +
+  geom_tile(color = "white") +
+  scale_fill_viridis_c(na.value = "grey92", name = "VAF (%)") +
+  labs(x = NULL, y = NULL, title = "Top 40 recurrent sub-clonal SNV sites") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), panel.grid = element_blank())
+p_sites_heat
+ggsave(file.path(out_dir, "recurrent_sites_VAF_heatmap.pdf"), p_sites_heat, width = 9, height = 8, units = "in")
+```
+
+## background mutation rate
+Background rate = alt reads supporting background calls (VAF < `background_max_vaf`) /
+bases sequenced across the panel (mean amplicon coverage from QC/coverage_summary.tsv x\npanel length). Per
+substitution class, the denominator is bases sequenced at that reference base (C:G or
+T:A, pyrimidine-collapsed), estimated as total bases x the panel's C:G (or T:A) fraction.
+
+These are lower bounds on the raw error rate: errors too rare for LoFreq to call at a
+given site aren't counted. Also reported: background calls per kb of panel, which is
+easier to picture but depends on depth (deeper samples can call rarer errors).
+
+Recurrent sites (in >= `min_recurrent_samples` samples) are site-specific artifacts and
+are reported separately from the sporadic (non-recurrent) background.
+```{r background rate}
+# depth comes from QC/coverage_summary.tsv (mean per-amplicon coverage), NOT the beds in
+# QC/coverage/ - those local beds are an older version (no trailing read-count columns,
+# which summarize_covbed_coverage.py expects) and for the 19118XD-23 batch report ~40x
+# where LoFreq sees ~7,000x. The beds are still fine for amplicon coordinates.
+cov_summary <- read.delim(file.path(dirname(coverage_dir), "coverage_summary.tsv"), stringsAsFactors = FALSE) %>%
+  mutate(File_ID = sub("_S[0-9]+_L[0-9]+_coverage$", "", sample),
+         Sample = sample_key$Sample_Name[match(File_ID, sample_key$File_ID)])
+
+# panel amplicons and their base composition (bed is 0-based; no overlapping amplicons)
+amplicons <- read.delim(panel_bed, header = FALSE, stringsAsFactors = FALSE)[, 1:3]
+names(amplicons) <- c("chrom", "start", "end")
+amp_seq <- getSeq(BSgenome.Hsapiens.UCSC.hg38, GRanges(amplicons$chrom, IRanges(amplicons$start + 1, amplicons$end)))
+amp_freq <- colSums(Biostrings::letterFrequency(amp_seq, c("A", "C", "G", "T")))
+panel_bp <- sum(amplicons$end - amplicons$start)
+frac_CG <- (amp_freq[["C"]] + amp_freq[["G"]]) / panel_bp
+
+bases_sequenced <- cov_summary %>%
+  transmute(Sample, mean_depth = mean_coverage,
+            bases_total = mean_coverage * panel_bp,
+            bases_CG = bases_total * frac_CG,
+            bases_TA = bases_total * (1 - frac_CG))
+
+# sanity check: coverage summary depth vs LoFreq's own depth at the called sites
+depth_check <- snvs %>% group_by(Sample) %>% summarise(median_lofreq_DP = median(DP), .groups = "drop") %>%
+  left_join(bases_sequenced %>% select(Sample, mean_depth), by = "Sample") %>%
+  mutate(ratio = round(median_lofreq_DP / mean_depth, 2))
+depth_check %>% arrange(ratio)
+if (any(depth_check$ratio < 0.5 | depth_check$ratio > 2)) warning("coverage summary depth disagrees with LoFreq DP for some samples - check depth_check")
+
+recurrent_keys <- with(recurrent_sites %>% filter(n_samples >= min_recurrent_samples),
+                       paste(CHROM, POS, REF, ALT))
+
+background <- snvs %>%
+  filter(AF < background_max_vaf) %>%
+  mutate(alt_reads = round(AF * DP),
+         site_class = ifelse(paste(CHROM, POS, REF, ALT) %in% recurrent_keys, "recurrent", "sporadic"),
+         ref_base = ifelse(substr(sub_type, 1, 1) == "C", "CG", "TA"))
+
+# per sample x substitution class
+rate_by_class <- background %>%
+  group_by(Sample, sub_type, ref_base) %>%
+  summarise(n_calls = n(), alt_reads = sum(alt_reads), .groups = "drop") %>%
+  complete(Sample, nesting(sub_type, ref_base), fill = list(n_calls = 0, alt_reads = 0)) %>%
+  left_join(bases_sequenced, by = "Sample") %>%
+  mutate(rate_per_Mb = alt_reads / ifelse(ref_base == "CG", bases_CG, bases_TA) * 1e6)
+
+# per sample overall, split into sporadic vs recurrent-site background
+rate_by_sample <- background %>%
+  group_by(Sample) %>%
+  # (sporadic sum first - summarise() would otherwise see alt_reads already collapsed)
+  summarise(n_background_calls = n(),
+            n_sporadic_calls = sum(site_class == "sporadic"),
+            alt_reads_sporadic = sum(alt_reads[site_class == "sporadic"]),
+            alt_reads = sum(alt_reads),
+            min_called_VAF = min(AF), .groups = "drop") %>%
+  left_join(bases_sequenced, by = "Sample") %>%
+  mutate(calls_per_kb = n_background_calls / panel_bp * 1e3,
+         frac_panel_positions_with_call = NA_real_,
+         rate_per_Mb = alt_reads / bases_total * 1e6,
+         sporadic_rate_per_Mb = alt_reads_sporadic / bases_total * 1e6,
+         recurrent_rate_per_Mb = rate_per_Mb - sporadic_rate_per_Mb)
+
+# fraction of panel positions with any background call (multiple alts at a site = 1)
+pos_hit <- background %>% distinct(Sample, CHROM, POS) %>% count(Sample, name = "n_positions")
+rate_by_sample$frac_panel_positions_with_call <- pos_hit$n_positions[match(rate_by_sample$Sample, pos_hit$Sample)] / panel_bp
+
+# whole cohort pooled
+pooled_class <- rate_by_class %>%
+  group_by(sub_type, ref_base) %>%
+  summarise(n_calls = sum(n_calls), alt_reads = sum(alt_reads),
+            bases = if (ref_base[1] == "CG") sum(bases_CG) else sum(bases_TA), .groups = "drop") %>%
+  mutate(rate_per_Mb = alt_reads / bases * 1e6)
+pooled_rate <- rate_by_sample %>%
+  summarise(Sample = "All samples (pooled)",
+            n_background_calls = sum(n_background_calls),
+            alt_reads = sum(alt_reads), alt_reads_sporadic = sum(alt_reads_sporadic),
+            bases_total = sum(bases_total)) %>%
+  mutate(rate_per_Mb = alt_reads / bases_total * 1e6,
+         sporadic_rate_per_Mb = alt_reads_sporadic / bases_total * 1e6,
+         recurrent_rate_per_Mb = rate_per_Mb - sporadic_rate_per_Mb)
+
+rate_summary <- rate_by_sample %>%
+  mutate(Sample = factor(Sample, levels = levels(snvs$Sample))) %>% arrange(Sample) %>%
+  select(Sample, mean_depth, n_background_calls, calls_per_kb, frac_panel_positions_with_call,
+         min_called_VAF, rate_per_Mb, sporadic_rate_per_Mb, recurrent_rate_per_Mb)
+rate_summary %>% mutate(across(where(is.numeric), ~ signif(.x, 3)))
+pooled_rate %>% select(Sample, n_background_calls, rate_per_Mb, sporadic_rate_per_Mb, recurrent_rate_per_Mb)
+pooled_class %>% select(sub_type, n_calls, rate_per_Mb)
+
+# cohort spread across samples (median / range), per class
+rate_by_class %>%
+  group_by(sub_type) %>%
+  summarise(median_rate_per_Mb = median(rate_per_Mb),
+            min_rate_per_Mb = min(rate_per_Mb), max_rate_per_Mb = max(rate_per_Mb), .groups = "drop")
+
+write.table(rate_summary, file.path(out_dir, "background_rate_by_sample.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+write.table(rate_by_class %>% select(Sample, sub_type, n_calls, alt_reads, rate_per_Mb),
+            file.path(out_dir, "background_rate_by_sample_and_class.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+write.table(bind_rows(pooled_class %>% mutate(Sample = "All samples (pooled)") %>% select(Sample, sub_type, n_calls, alt_reads, rate_per_Mb),
+                      pooled_rate %>% transmute(Sample, sub_type = "all", n_calls = n_background_calls, alt_reads, rate_per_Mb)),
+            file.path(out_dir, "background_rate_pooled.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+
+sub_colors <- c("C>A" = "#2EBAED", "C>G" = "#000000", "C>T" = "#DE1C14",
+                "T>A" = "#D4D2D2", "T>C" = "#ADCC54", "T>G" = "#F0D0CE")
+
+p_rate_class <- ggplot(rate_by_class %>% mutate(Sample = factor(Sample, levels = levels(snvs$Sample))),
+                       aes(x = Sample, y = rate_per_Mb, colour = sub_type)) +
+  geom_hline(data = pooled_class, aes(yintercept = rate_per_Mb, colour = sub_type), linetype = "dashed", linewidth = 0.4) +
+  geom_point(size = 2) +
+  scale_colour_manual(values = sub_colors) +
+  scale_y_log10() +
+  labs(x = NULL, y = "Background alt reads per Mb sequenced\n(at that reference base)", colour = "Substitution",
+       title = paste0("Background substitution rate by class (calls <", background_max_vaf * 100, "% VAF; dashed = pooled)")) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p_rate_class
+ggsave(file.path(out_dir, "background_rate_by_class.pdf"), p_rate_class, width = 9, height = 4.5, units = "in")
+
+p_rate_sample <- rate_summary %>%
+  select(Sample, sporadic = sporadic_rate_per_Mb, `recurrent sites` = recurrent_rate_per_Mb) %>%
+  pivot_longer(-Sample, names_to = "background", values_to = "rate_per_Mb") %>%
+  ggplot(aes(x = Sample, y = rate_per_Mb, fill = background)) +
+  geom_col(width = 0.85) +
+  geom_hline(yintercept = pooled_rate$rate_per_Mb, linetype = "dashed", colour = "grey40") +
+  scale_fill_manual(values = c(sporadic = "grey60", `recurrent sites` = "#DE1C14")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "Background alt reads per Mb sequenced", fill = NULL,
+       title = "Overall background rate per sample (dashed = pooled)") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p_rate_sample
+ggsave(file.path(out_dir, "background_rate_by_sample.pdf"), p_rate_sample, width = 9, height = 4, units = "in")
+
+# how much the pooled rate depends on the background VAF cutoff
+sapply(c(0.005, 0.01, 0.02, 0.05), function(v) {
+  b <- snvs %>% filter(AF < v)
+  sum(round(b$AF * b$DP)) / sum(bases_sequenced$bases_total) * 1e6
+}) %>% setNames(paste0("<", c(0.5, 1, 2, 5), "% VAF")) %>% round(1)
+```
+
+## comparison to COSMIC signatures
+Rough guide only (panel vs genome context composition - see top). Includes the COSMIC
+"possible artifact" signatures, since that's mostly what a background profile should
+resemble.
+```{r cosmic}
+cosmic <- get_known_signatures(muttype = "snv", source = "COSMIC", genome = "GRCh38",
+                               incl_poss_artifacts = TRUE)
+
+cosmic_cos <- cos_sim_matrix(cbind(mut_mat_pooled, mut_mat_vaf), cosmic)
+top_cosmic <- as.data.frame(as.table(cosmic_cos)) %>%
+  rename(profile = Var1, signature = Var2, cos_sim = Freq) %>%
+  group_by(profile) %>% slice_max(cos_sim, n = 5) %>% ungroup() %>%
+  mutate(cos_sim = round(cos_sim, 3))
+top_cosmic
+write.table(top_cosmic, file.path(out_dir, "top_COSMIC_cosine_similarity.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+
+# same per individual sample
+cosmic_cos_sample <- cos_sim_matrix(mut_mat_sample, cosmic)
+write.table(round(cosmic_cos_sample, 3), file.path(out_dir, "COSMIC_cosine_similarity_by_sample_full.tsv"),
+            sep = "\t", quote = FALSE, col.names = NA)
+
+top_cosmic_sample <- as.data.frame(as.table(cosmic_cos_sample)) %>%
+  rename(Sample = Var1, signature = Var2, cos_sim = Freq) %>%
+  group_by(Sample) %>% slice_max(cos_sim, n = 5) %>%
+  mutate(rank = row_number()) %>% ungroup() %>%
+  mutate(cos_sim = round(cos_sim, 3))
+write.table(top_cosmic_sample, file.path(out_dir, "top_COSMIC_cosine_similarity_by_sample.tsv"),
+            sep = "\t", quote = FALSE, row.names = FALSE)
+
+# one row per sample: best match and its similarity, for a quick scan
+top_cosmic_sample %>%
+  filter(rank == 1) %>%
+  select(Sample, best_signature = signature, cos_sim) %>%
+  left_join(sample_similarity %>% select(Sample, n_SNVs), by = "Sample")
+
+# heatmap restricted to signatures that are a top-5 hit for at least one sample -
+# all ~80 COSMIC signatures would be unreadable
+# (columns ordered by clustering here rather than via cluster_cols, which draws the
+# column dendrogram down the side where it looks like it's clustering the samples)
+heat_sigs <- unique(as.character(top_cosmic_sample$signature))
+heat_sigs <- heat_sigs[hclust(dist(t(cosmic_cos_sample[, heat_sigs])))$order]
+p_cosmic_sample <- plot_cosine_heatmap(cosmic_cos_sample[, heat_sigs, drop = FALSE],
+                                       cluster_rows = FALSE, cluster_cols = FALSE, plot_values = TRUE) +
+  ggtitle("Cosine similarity to COSMIC signatures (top-5 hits per sample)")
+p_cosmic_sample
+ggsave(file.path(out_dir, "COSMIC_cosine_similarity_by_sample_heatmap.pdf"), p_cosmic_sample,
+       width = 1.5 + 0.45 * length(heat_sigs), height = 8, units = "in")
+```
+
+## trinucleotide opportunity correction
+The panel is ~55 kb of cancer gene exons, so its trinucleotide make-up differs from the
+genome's - e.g. CpG contexts are far more common in GC-rich exons than genome-wide.
+Raw counts per context partly just reflect how often each context was sequenced.
+
+Two corrections here, both from the background calls (VAF < `background_max_vaf`):
+
+1. **Per-context rate** = background alt reads at that context / bases sequenced at
+   that trinucleotide (pyrimidine-collapsed, both strands). Bases sequenced per context =
+   the sample's total bases (coverage_summary.tsv) x the context's share of the panel,
+   with each amplicon weighted by its relative depth. A flat profile here would mean
+   every context errs at the same rate, regardless of how common it is.
+2. **Genome-equivalent profile** = per-context rate x the number of times that
+   trinucleotide occurs in hg38 - i.e. what the profile would look like if the same
+   per-context rates applied across the whole genome. This is the scale the COSMIC
+   GRCh38 signatures are on, so the COSMIC comparison is redone on these profiles.
+
+Relative amplicon depth comes from the 19118XD-17 coverage beds only (the -23 batch
+beds in QC/coverage are stale - see the background rate section) and is applied to every
+sample. Amplicon depth patterns are driven by the panel's primer efficiencies, so they're
+broadly shared between samples, but this is an approximation.
+```{r opportunity correction}
+# --- panel trinucleotide opportunity -----------------------------------------------
+collapse_pyrimidine <- function(tri_counts) {
+  tri <- names(tri_counts)
+  pyr <- ifelse(substr(tri, 2, 2) %in% c("C", "T"), tri,
+                as.character(Biostrings::reverseComplement(Biostrings::DNAStringSet(tri))))
+  tapply(tri_counts, pyr, sum)
+}
+
+# pad each amplicon by 1 bp either side so every panel base (edges included) gets its
+# full trinucleotide - bed is 0-based, so 1-based start-1 .. end+1 = bed start .. end+1
+amp_seq_padded <- getSeq(BSgenome.Hsapiens.UCSC.hg38,
+                         GRanges(amplicons$chrom, IRanges(amplicons$start, amplicons$end + 1)))
+tri_by_amplicon <- Biostrings::trinucleotideFrequency(amp_seq_padded)   # amplicons x 64
+
+# relative depth per amplicon (mean = 1), averaged over the -17 batch beds
+beds_17 <- list.files(coverage_dir, pattern = "^19118XD-17.*_coverage\\.bed$", full.names = TRUE)
+rel_depth <- rowMeans(sapply(beds_17, function(f) {
+  d <- read.delim(f, header = FALSE, stringsAsFactors = FALSE)
+  d <- d[match(paste(amplicons$chrom, amplicons$start), paste(d$V1, d$V2)), ]
+  dep <- d$V7 / (d$V3 - d$V2)
+  dep / mean(dep)
+}))
+
+panel_tri <- collapse_pyrimidine(colSums(tri_by_amplicon * rel_depth))   # depth-weighted
+panel_tri_unweighted <- collapse_pyrimidine(colSums(tri_by_amplicon))
+panel_tri_share <- panel_tri / sum(panel_tri)
+
+# --- genome trinucleotide counts (hg38 primary chromosomes), cached ---------------
+genome_tri_file <- file.path(out_dir, "hg38_trinucleotide_counts.tsv")
+if (file.exists(genome_tri_file)) {
+  genome_tri_raw <- read.delim(genome_tri_file, stringsAsFactors = FALSE)
+  genome_tri_raw <- setNames(genome_tri_raw$count, genome_tri_raw$trinucleotide)
+} else {
+  genome_tri_raw <- Reduce(`+`, lapply(paste0("chr", c(1:22, "X", "Y")), function(chr) {
+    Biostrings::trinucleotideFrequency(BSgenome.Hsapiens.UCSC.hg38[[chr]])   # N-containing ones are skipped
+  }))
+  write.table(data.frame(trinucleotide = names(genome_tri_raw), count = genome_tri_raw),
+              genome_tri_file, sep = "\t", quote = FALSE, row.names = FALSE)
+}
+genome_tri <- collapse_pyrimidine(genome_tri_raw)
+genome_tri_share <- genome_tri / sum(genome_tri)
+
+# how different is the panel from the genome? (>1 = over-represented in the panel)
+tri_compare <- data.frame(trinucleotide = names(panel_tri_share),
+                          panel_share = as.numeric(panel_tri_share),
+                          panel_share_unweighted = as.numeric(panel_tri_unweighted / sum(panel_tri_unweighted)),
+                          genome_share = as.numeric(genome_tri_share[names(panel_tri_share)])) %>%
+  mutate(panel_vs_genome = panel_share / genome_share,
+         centre = paste0(substr(trinucleotide, 2, 2), ":", chartr("CT", "GA", substr(trinucleotide, 2, 2))),
+         CpG = substr(trinucleotide, 2, 3) == "CG")
+tri_compare %>% arrange(desc(panel_vs_genome)) %>% mutate(across(where(is.numeric), ~ signif(.x, 3)))
+write.table(tri_compare, file.path(out_dir, "trinucleotide_panel_vs_genome.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+
+p_tri <- ggplot(tri_compare, aes(x = reorder(trinucleotide, panel_vs_genome), y = panel_vs_genome, fill = CpG)) +
+  geom_col() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_fill_manual(values = c(`TRUE` = "#DE1C14", `FALSE` = "grey60")) +
+  facet_grid(~ centre, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = "Panel share / genome share", fill = "CpG",
+       title = "Trinucleotide representation in the panel vs hg38 (depth-weighted)") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p_tri
+ggsave(file.path(out_dir, "trinucleotide_panel_vs_genome.pdf"), p_tri, width = 9, height = 4, units = "in")
+
+# --- per-context background rates -------------------------------------------------
+sbs96_rows <- rownames(mut_mat_sample)
+row_tri <- paste0(substr(sbs96_rows, 1, 1), substr(sbs96_rows, 3, 3), substr(sbs96_rows, 7, 7))
+sample_cols <- colnames(mut_mat_sample)
+
+# background alt reads per context x sample
+alt_mat <- background %>%
+  mutate(Sample = as.character(Sample)) %>%
+  count(sbs96, Sample, wt = alt_reads) %>%
+  pivot_wider(names_from = Sample, values_from = n, values_fill = 0) %>%
+  tibble::column_to_rownames("sbs96") %>%
+  as.matrix()
+alt_mat <- alt_mat[match(sbs96_rows, rownames(alt_mat)), sample_cols, drop = FALSE]
+alt_mat[is.na(alt_mat)] <- 0
+rownames(alt_mat) <- sbs96_rows
+
+bases_total_by_sample <- bases_sequenced$bases_total[match(sample_cols, bases_sequenced$Sample)]
+context_bases <- outer(as.numeric(panel_tri_share[row_tri]), bases_total_by_sample)   # 96 x samples
+
+rate_mat <- alt_mat / context_bases * 1e6                                             # per Mb at that context
+rate_pooled <- rowSums(alt_mat) / (as.numeric(panel_tri_share[row_tri]) * sum(bases_total_by_sample)) * 1e6
+rate_pooled_mat <- matrix(rate_pooled, dimnames = list(sbs96_rows, "All samples"))
+
+write.table(round(cbind(`All samples` = rate_pooled, rate_mat), 3),
+            file.path(out_dir, "SBS96_background_rate_per_context.tsv"), sep = "\t", quote = FALSE, col.names = NA)
+
+p_rate_ctx <- plot_sbs96(rate_pooled_mat, counts = TRUE) +
+  ylab("Background alt reads\nper Mb at that context") +
+  ggtitle(paste0("Per-context background rate, all samples pooled (calls <", background_max_vaf * 100, "% VAF)"))
+p_rate_ctx
+ggsave(file.path(out_dir, "SBS96_background_rate_per_context.pdf"), p_rate_ctx, width = 10, height = 3, units = "in")
+
+# --- genome-equivalent profiles ---------------------------------------------------
+genome_eq <- rate_mat * as.numeric(genome_tri[row_tri])
+genome_eq_pooled <- matrix(rate_pooled * as.numeric(genome_tri[row_tri]), dimnames = list(sbs96_rows, "All samples"))
+
+# raw (as sequenced) vs genome-equivalent, pooled background
+raw_bg_pooled <- matrix(rowSums(alt_mat), dimnames = list(sbs96_rows, "As sequenced (panel)"))
+compare_mat <- cbind(raw_bg_pooled, `Genome-equivalent` = genome_eq_pooled[, 1])
+p_geq <- plot_sbs96(compare_mat) + ggtitle("Pooled background profile: as sequenced vs genome-equivalent")
+p_geq
+ggsave(file.path(out_dir, "SBS96_genome_equivalent_pooled.pdf"), p_geq, width = 10, height = 4.5, units = "in")
+
+# how much did the correction change the 6-class make-up?
+sub6 <- substr(sbs96_rows, 3, 5)
+round(100 * rbind(as_sequenced = tapply(raw_bg_pooled[, 1], sub6, sum) / sum(raw_bg_pooled),
+                  genome_equivalent = tapply(genome_eq_pooled[, 1], sub6, sum) / sum(genome_eq_pooled)), 1)
+cat("cosine similarity, as sequenced vs genome-equivalent:", round(cos_sim(raw_bg_pooled[, 1], genome_eq_pooled[, 1]), 3), "\n")
+
+geq_lab <- genome_eq; colnames(geq_lab) <- paste0(colnames(genome_eq), " (n=", format(colSums(mut_mat_sample), big.mark = ","), ")")
+ymax_geq <- max(sweep(genome_eq, 2, colSums(genome_eq), "/"), na.rm = TRUE) * 1.05
+pdf(file.path(out_dir, "SBS96_genome_equivalent_by_sample.pdf"), width = 10, height = 1.6 * samples_per_page + 1)
+for (idx in pages) {
+  print(plot_sbs96(geq_lab[, idx, drop = FALSE], ymax = ymax_geq) + ggtitle("Genome-equivalent background profiles"))
+}
+dev.off()
+
+# --- COSMIC comparison on genome-equivalent profiles ------------------------------
+cosmic_cos_geq <- cos_sim_matrix(cbind(genome_eq_pooled, genome_eq), cosmic)
+best_match <- function(cm) {
+  data.frame(profile = rownames(cm),
+             best_signature = colnames(cm)[apply(cm, 1, which.max)],
+             cos_sim = round(apply(cm, 1, max), 3))
+}
+cosmic_before_after <- best_match(cos_sim_matrix(cbind(`All samples` = rowSums(alt_mat), alt_mat), cosmic)) %>%
+  rename(best_as_sequenced = best_signature, cos_as_sequenced = cos_sim) %>%
+  left_join(best_match(cosmic_cos_geq) %>% rename(best_genome_eq = best_signature, cos_genome_eq = cos_sim),
+            by = "profile")
+cosmic_before_after
+write.table(cosmic_before_after, file.path(out_dir, "COSMIC_best_match_as_sequenced_vs_genome_equivalent.tsv"),
+            sep = "\t", quote = FALSE, row.names = FALSE)
+
+top_cosmic_geq <- as.data.frame(as.table(cosmic_cos_geq)) %>%
+  rename(profile = Var1, signature = Var2, cos_sim = Freq) %>%
+  group_by(profile) %>% slice_max(cos_sim, n = 5) %>% mutate(rank = row_number()) %>% ungroup() %>%
+  mutate(cos_sim = round(cos_sim, 3))
+write.table(top_cosmic_geq, file.path(out_dir, "top_COSMIC_cosine_similarity_genome_equivalent.tsv"),
+            sep = "\t", quote = FALSE, row.names = FALSE)
+
+heat_sigs_geq <- unique(as.character(top_cosmic_geq$signature))
+heat_sigs_geq <- heat_sigs_geq[hclust(dist(t(cosmic_cos_geq[, heat_sigs_geq, drop = FALSE])))$order]
+p_cosmic_geq <- plot_cosine_heatmap(cosmic_cos_geq[, heat_sigs_geq, drop = FALSE],
+                                    cluster_rows = FALSE, cluster_cols = FALSE, plot_values = TRUE) +
+  ggtitle("Cosine similarity to COSMIC, genome-equivalent background profiles")
+p_cosmic_geq
+ggsave(file.path(out_dir, "COSMIC_cosine_similarity_genome_equivalent_heatmap.pdf"), p_cosmic_geq,
+       width = 1.5 + 0.45 * length(heat_sigs_geq), height = 8.5, units = "in")
+```

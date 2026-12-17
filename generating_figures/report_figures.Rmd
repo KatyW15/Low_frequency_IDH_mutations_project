@@ -1,0 +1,1238 @@
+---
+title: "report_figures"
+date: "2026-09-16"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+
+Generating figures for a clinical trial application report
+the following items were requested:
+  -Full variant tables (.vcf files)
+  -Details on sequencing metrics
+  -Mutation heatmap
+  -VAF distribution plot
+
+Regarding the VAF distribution plot:
+"
+What I had in mind is a box-and-whisker plot with VAF on the y-axis and gene on the x-axis, including only genes that are recurrently altered. We would typically apply a minimum frequency threshold (e.g. genes altered in at least 10% of patients or in at least five patients).
+
+This type of visualization can help identify mutations that tend to occur at relatively higher or lower VAFs across the cohort. It not perfect but it can provide an initial view of potential clonal hierarchies and help generate hypotheses for further investigation. I think this would be interesting because in this case IDH1/2 are always extremely low VAF.
+"
+
+## plan
+Mutation Heatmap:
+select the top x most common or highest vaf mutations and plot mutation vs sample, color coded by vaf %
+
+VAF distribution plot(s):
+make versions for >10% VAF and observed in at least 20%(?) of patients
+need to plot mutation vs VAF boxplots with dots for each patient
+table format: long table, mutation col, VAF col, patient ID col
+
+
+
+### Mutation Heatmaps ###
+1. read in list of maf files
+```{r}
+#BiocManager::install("maftools")
+library(maftools)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+maf_files <- list.files("filtered/Oncozoom_panel/maf", pattern = "\\.maf(\\.gz)?$", full.names = TRUE)
+maf <- merge_mafs(maf_files)   # combines all MAFs, keeps Tumor_Sample_Barcode as sample ID
+
+IDH_maf_files <- list.files("maf_files/IDH_only", pattern = "\\.maf(\\.gz)?$", full.names = TRUE)
+IDH_maf <- merge_mafs(IDH_maf_files)   # was accidentally re-merging maf_files (the panel) instead of IDH_maf_files
+```
+
+
+```{r read vcfs}
+library(vcfR)
+#test_vcf <- read.vcfR("vcf_files/19118XD-17-01_S1_L002.flt.vcf")
+
+# extract pieces
+#fix_data <- test_vcf@fix   # CHROM, POS, ID, REF, ALT, QUAL, FILTER, INFO
+#gt_data  <- test_vcf@gt    # genotype matrix - empty here, these vcfs have no FORMAT/sample columns
+
+# turns out the mafs' t_depth/t_ref_count/t_alt_count columns are blank for every
+# variant in every file (checked - not a parsing issue, the caller just didn't
+# populate them) so VAF has to come from the vcfs instead. These vcfs don't carry
+# per-sample genotype fields either - VAF is already precomputed in INFO/AF.
+
+## read in all vcfs and pull out CHROM/POS/REF/ALT + INFO/AF for each sample
+vcf_files <- list.files("filtered/Oncozoom_panel/vcf", pattern = "\\.vcf(\\.gz)?$", full.names = TRUE)
+
+# sample name regex handles both naming conventions: Oncozoom_panel files end in
+# ".flt.vcf", IDH_only files just end in ".vcf" - matching the optional ".flt" makes
+# this one function work for both, rather than needing a second copy
+read_vcf_af <- function(f) {
+  v <- read.vcfR(f, verbose = FALSE)
+  fix <- as.data.frame(v@fix, stringsAsFactors = FALSE)
+  fix$vcf_AF <- extract.info(v, "AF", as.numeric = TRUE)
+  fix$Tumor_Sample_Barcode <- sub("\\.(flt\\.)?vcf(\\.gz)?$", "", basename(f))
+  fix[, c("Tumor_Sample_Barcode", "CHROM", "POS", "REF", "ALT", "vcf_AF")]
+}
+
+vcf_af <- bind_rows(lapply(vcf_files, read_vcf_af)) %>%
+  mutate(POS = as.integer(POS))
+
+## read in IDH-only vcf's - a separate, more sensitive deep-resequencing assay
+## (LoFreq, alpha=0.05) targeted just at the IDH1/IDH2 hotspot region, run because the
+## broad panel isn't sensitive enough to reliably catch these low-VAF IDH mutations -
+## e.g. it found IDH1 R132H in 2 samples here that never showed up in the panel data at all
+IDH_vcf_files <- list.files("vcf_files/IDH_only", pattern = "\\.vcf(\\.gz)?$", full.names = TRUE)
+
+IDH_vcf_af <- bind_rows(lapply(IDH_vcf_files, read_vcf_af)) %>%
+  mutate(POS = as.integer(POS))
+```
+
+
+2. make table of VAFs with sample(row) vs mutation(col)
+```{r make table}
+#all mutations as cat(gene_name, HGVSp_short) i.e.TP53_P72R
+
+# as.data.frame() here matters - maf@data is a data.table, and joining it with
+# dplyr while it's still a data.table silently drops matches (data.table's own
+# indexing intercepts the join). Also note maf@data already has a column called
+# "AF" (VEP's gnomAD population frequency) - unrelated to the vcf_AF we're
+# joining in below, kept separate so they don't collide.
+maf_df <- as.data.frame(maf@data) %>%
+  mutate(
+    aa_change = sub("^p\\.", "", HGVSp_Short),
+    # splice-site variants don't get a protein-level change, fall back to the coding change
+    Mutation = ifelse(!is.na(aa_change) & aa_change != "" & aa_change != "?",
+                       paste(Hugo_Symbol, aa_change, sep = "_"),
+                       paste(Hugo_Symbol, HGVSc, sep = "_")),
+    Chromosome = as.character(Chromosome),
+    Reference_Allele = as.character(Reference_Allele),
+    Tumor_Seq_Allele2 = as.character(Tumor_Seq_Allele2),
+    Tumor_Sample_Barcode = as.character(Tumor_Sample_Barcode),
+    vcf_pos = as.integer(vcf_pos)
+  ) %>%
+  left_join(
+    vcf_af,
+    by = c("Tumor_Sample_Barcode", "Chromosome" = "CHROM", "vcf_pos" = "POS",
+           "Reference_Allele" = "REF", "Tumor_Seq_Allele2" = "ALT")
+  ) %>%
+  mutate(VAF = 100 * vcf_AF)
+
+# collapse to one VAF per mutation x sample (max, in case the same mutation was called twice in a sample)
+# no driver-panel restriction - the panel MAFs/VCFs were already filtered to PolyPhen
+# possibly/probably_damaging by filter_polyphen.py
+vaf_table <- maf_df %>%
+  filter(!is.na(VAF)) %>%
+  group_by(Mutation, Tumor_Sample_Barcode) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+# same construction, but for the dedicated IDH-only assay - used later to source the
+# flagged IDH1/IDH2 mutations in the VAF distribution boxplot instead of the panel data
+idh_maf_df <- as.data.frame(IDH_maf@data) %>%
+  mutate(
+    aa_change = sub("^p\\.", "", HGVSp_Short),
+    Mutation = ifelse(!is.na(aa_change) & aa_change != "" & aa_change != "?",
+                       paste(Hugo_Symbol, aa_change, sep = "_"),
+                       paste(Hugo_Symbol, HGVSc, sep = "_")),
+    Chromosome = as.character(Chromosome),
+    Reference_Allele = as.character(Reference_Allele),
+    Tumor_Seq_Allele2 = as.character(Tumor_Seq_Allele2),
+    Tumor_Sample_Barcode = as.character(Tumor_Sample_Barcode),
+    vcf_pos = as.integer(vcf_pos)
+  ) %>%
+  left_join(
+    IDH_vcf_af,
+    by = c("Tumor_Sample_Barcode", "Chromosome" = "CHROM", "vcf_pos" = "POS",
+           "Reference_Allele" = "REF", "Tumor_Seq_Allele2" = "ALT")
+  ) %>%
+  mutate(VAF = 100 * vcf_AF)
+```
+
+3. pick the top mutations (present in >= `min_heatmap_samples` samples, ranked by
+sample count, ties broken by max VAF) and plot the heatmap.
+The panel data is no longer restricted to the curated driver hotspot list; it is only
+filtered to PolyPhen possibly/probably_damaging (filter_polyphen.py). The VAF floor is left
+at 0 and only a minimum sample count is applied.
+```{r top mutations}
+top_n_mutations <- 20
+min_heatmap_vaf <- 0
+min_heatmap_samples <- 26
+
+mutation_frequency_heatmap <- vaf_table %>%
+  group_by(Mutation) %>%
+  summarise(n_samples = n_distinct(Tumor_Sample_Barcode[VAF >= min_heatmap_vaf]),
+            max_vaf = max(VAF), .groups = "drop") %>%
+  arrange(desc(n_samples), desc(max_vaf))
+
+top_mutations <- mutation_frequency_heatmap %>%
+  filter(n_samples >= min_heatmap_samples) %>%
+  slice_head(n = top_n_mutations) %>%
+  pull(Mutation)
+
+all_samples_unordered <- sort(unique(maf_df$Tumor_Sample_Barcode))
+
+# swap file-name-derived barcodes for the human-readable names in sample_key.txt -
+# File_ID there matches the barcode with the sequencer's "_S#_L###" suffix stripped
+# (same as Patient_ID elsewhere)
+sample_key <- read.delim("sample_key.txt", sep = "\t", stringsAsFactors = FALSE)
+names(sample_key) <- c("Sample_Name", "File_ID")
+
+# requested display order for the sample axis - a handful of these (LCH, AVM, VM) are
+# named without the trailing "1" that sample_key.txt uses, matched by prefix below, and
+# several (CHA1/CHA2a/CHA2b/KS1a/KS1b/VL1/VL2) aren't in this cohort's data at all and
+# are dropped with a warning rather than silently ignored
+desired_sample_order <- c(
+  "CA1", "CA2", "CA3", "CA4", "CA5", "CA6", "CA7", "CA8", "CA9", "CA10",
+  "CA11", "CA12", "CA13", "CA14", "CA15", "CA16", "CA17", "CA18", "CA19", "CA20",
+  "SA1", "SA2", "SCH1", "SCH2", "LCH", "AVM", "VM",
+  "CHA1", "CHA2a", "CHA2b", "KS1a", "KS1b", "VL1", "VL2"
+)
+
+match_sample_name <- function(name) {
+  exact <- sample_key$Sample_Name[sample_key$Sample_Name == name]
+  if (length(exact) == 1) return(exact)
+  prefix <- sample_key$Sample_Name[startsWith(sample_key$Sample_Name, name)]
+  if (length(prefix) == 1) return(prefix)
+  NA_character_
+}
+matched_sample_names <- vapply(desired_sample_order, match_sample_name, character(1))
+if (any(is.na(matched_sample_names))) {
+  warning("no data for requested sample(s): ", paste(desired_sample_order[is.na(matched_sample_names)], collapse = ", "))
+}
+sample_labels <- na.omit(matched_sample_names)
+# translate the ordered display names back to their full Tumor_Sample_Barcode values
+file_id_by_sample_name <- setNames(sample_key$File_ID, sample_key$Sample_Name)
+barcode_by_file_id <- setNames(all_samples_unordered, sub("_S[0-9]+_L[0-9]+$", "", all_samples_unordered))
+all_samples <- unname(barcode_by_file_id[file_id_by_sample_name[sample_labels]])
+
+# the three flagged IDH hotspots (defined here, early, since every heatmap in this
+# notebook needs them - reused as-is by the "recurrent mutations" and "shared plotting
+# helpers" chunks below rather than redefined) - always shown on every heatmap regardless
+# of whether a method's own filter selected them, sourced from idh_maf_df (the dedicated
+# IDH-only assay) rather than the panel, since that assay is what's actually sensitive
+# enough to catch them (e.g. IDH1 R132H is only ever called there)
+always_include_mutations <- c("IDH1R132C", "IDH1R132H", "IDH2R172K")
+always_include_mutations_underscore <- c("IDH1_R132C", "IDH1_R132H", "IDH2_R172K")
+
+idh_flagged_heatmap_data <- idh_maf_df %>%
+  filter(!is.na(VAF), Mutation %in% always_include_mutations_underscore) %>%
+  group_by(Mutation, Hugo_Symbol, Tumor_Sample_Barcode) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+plotted_mutations <- c(top_mutations, setdiff(always_include_mutations_underscore, top_mutations))
+
+# complete() fills in samples with no hit in a given top mutation as NA, so wild-type
+# samples still show up (as gray tiles) instead of just being missing from the plot.
+# method's own top mutations first, IDH hotspots excluded there and appended from the
+# dedicated assay instead, so a mutation selected by both isn't plotted twice.
+heatmap_data <- bind_rows(
+    vaf_table %>% filter(Mutation %in% top_mutations, !Mutation %in% always_include_mutations_underscore),
+    idh_flagged_heatmap_data
+  ) %>%
+  complete(Mutation = plotted_mutations, Tumor_Sample_Barcode = all_samples) %>%
+  mutate(
+    Mutation = factor(Mutation, levels = plotted_mutations),
+    Tumor_Sample_Barcode = factor(Tumor_Sample_Barcode, levels = rev(all_samples), labels = rev(sample_labels))
+  )
+```
+
+```{r mutation heatmap}
+
+
+p <- ggplot(heatmap_data, aes(x = Mutation, y = Tumor_Sample_Barcode, fill = VAF)) +
+  geom_tile(color = "#fcfcfb", linewidth = 0.5) +
+  scale_fill_gradientn(
+    colors = c("#cde2fb", "#6da7ec", "#256abf", "#0d366b"),
+    # log1p transform instead of a hard limit - the data is extremely right-skewed (most
+    # VAFs <1%, then IDH1_R132C jumps to 15-25%), so a linear 0-100 (or even 0-30) scale
+    # makes everything below ~5% look identical. sqrt spreads out the low end for real
+    # contrast while still fitting every point (auto-ranges to the real data, so nothing
+    # above a fixed ceiling gets clipped to gray/excluded)
+    trans = "log1p",
+    na.value = "#e1e0d9",
+    name = "VAF (%)"
+  ) +
+  labs(
+    title = "Mutations present in at least 26 samples",
+    x = "Mutation",
+    y = "Sample"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+    axis.text.y = element_text(size = 8),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+p
+#save
+ggsave("mutation_heatmaps/polyphen_heatmap.pdf", plot = p, width = 5, height = 5, units = "in")
+
+```
+
+
+4. pick top mutations by mutations with the highest VAF and plot heatmap
+```{r top mutations by vaf}
+top_n_by_vaf <- 20
+#ranks mutations by max_vaf (descending), tie-broken by n_samples
+# same vaf_table as section 3, just ranked by max VAF instead of how many samples carry it
+mutation_by_vaf <- vaf_table %>%
+  group_by(Mutation) %>%
+  summarise(max_vaf = max(VAF), n_samples = n_distinct(Tumor_Sample_Barcode), .groups = "drop") %>%
+  arrange(desc(max_vaf), desc(n_samples))
+
+top_mutations_by_vaf <- mutation_by_vaf %>%
+  slice_head(n = top_n_by_vaf) %>%
+  pull(Mutation)
+
+heatmap_data_by_vaf <- vaf_table %>%
+  filter(Mutation %in% top_mutations_by_vaf) %>%
+  complete(Mutation = top_mutations_by_vaf, Tumor_Sample_Barcode = all_samples) %>%
+  mutate(
+    Mutation = factor(Mutation, levels = top_mutations_by_vaf),
+    # sample_labels/all_samples computed in the "top mutations" chunk above
+    Tumor_Sample_Barcode = factor(Tumor_Sample_Barcode, levels = rev(all_samples), labels = rev(sample_labels))
+  )
+```
+
+```{r mutation heatmap by vaf, fig.width=10, fig.height=10}
+p2 <- ggplot(heatmap_data_by_vaf, aes(x = Mutation, y = Tumor_Sample_Barcode, fill = VAF)) +
+  geom_tile(color = "#fcfcfb", linewidth = 0.5) +
+  scale_fill_gradientn(
+    colors = c("#cde2fb", "#6da7ec", "#256abf", "#0d366b"),
+    # same log1p transform as the other heatmap - see its comment for why
+    trans = "log1p",
+    na.value = "#e1e0d9",
+    name = "VAF (%)"
+  ) +
+  labs(
+    title = paste("Top", top_n_by_vaf, "highest-VAF mutations"),
+    x = "Mutation",
+    y = "Sample"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+    axis.text.y = element_text(size = 8),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+#save
+ggsave("mutation_heatmaps/top_20_by_vaf_heatmap.pdf", plot = p2, width = 6, height = 5, units = "in")
+
+```
+
+
+
+
+### VAF distribution plots ###
+
+1. build a long table of mutation (gene + specific site) x patient VAF.
+Patient_ID strips the sequencer's "_S#_L###" suffix off Tumor_Sample_Barcode - in this
+cohort that's a 1:1 map (27 barcodes, 27 patients), so this is just future-proofing for
+the case where a patient has more than one sample. Mutation_Label is gene+site with no
+separator (e.g. "IDH1R132C") per how these get referred to in discussion/reports.
+```{r mutation vaf table}
+maf_df <- maf_df %>%
+  mutate(
+    Patient_ID = sub("_S[0-9]+_L[0-9]+$", "", Tumor_Sample_Barcode),
+    Mutation_Label = paste0(Hugo_Symbol, aa_change)
+  )
+
+# max VAF per mutation x patient, in case a patient has >1 call for the same
+# mutation - keeps one dot per patient per mutation for the boxplot below.
+mutation_vaf_table <- maf_df %>%
+  filter(!is.na(VAF)) %>%
+  group_by(Hugo_Symbol, Mutation_Label, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+# same, from the dedicated IDH-only assay - this is what the flagged IDH1/IDH2
+# mutations get plotted from below, since it's far more sensitive at that locus
+# than the broad panel (e.g. it's the only one of the two that ever calls R132H)
+idh_maf_df <- idh_maf_df %>%
+  mutate(
+    Patient_ID = sub("_S[0-9]+_L[0-9]+$", "", Tumor_Sample_Barcode),
+    Mutation_Label = paste0(Hugo_Symbol, aa_change)
+  )
+
+# IDH-only assay is left unfiltered (no PolyPhen or driver-panel filter) - IDH1 R132C/R132H
+# are called "benign" by PolyPhen and would be lost otherwise
+idh_mutation_vaf_table <- idh_maf_df %>%
+  filter(!is.na(VAF)) %>%
+  group_by(Hugo_Symbol, Mutation_Label, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+```
+
+2. keep only recurrent specific mutations - seen in at least `min_patients` patients
+(all of a qualifying mutation's patients still show up in the boxplot, whatever their
+individual VAF - the threshold only gates which mutations get a box).
+NOTE: mutation_vaf_table is not restricted to the driver hotspot list; it is the
+PolyPhen-filtered panel data. The VAF floor is 0 and the patient threshold is 3 - revisit
+these now that the hotspot restriction is gone, since more low-recurrence background
+variants can pass.
+```{r recurrent mutations}
+min_vaf <- 0
+min_patients <- 3
+
+total_patients <- n_distinct(mutation_vaf_table$Patient_ID)
+
+mutation_frequency <- mutation_vaf_table %>%
+  group_by(Hugo_Symbol, Mutation_Label) %>%
+  summarise(n_patients = n_distinct(Patient_ID[VAF >= min_vaf]), median_vaf = median(VAF), .groups = "drop") %>%
+  arrange(desc(n_patients))
+
+recurrent_mutations <- mutation_frequency %>%
+  filter(n_patients >= min_patients) %>%
+  pull(Mutation_Label)
+
+# "≥3 patients" when min_vaf is 0 (no floor) instead of the redundant "≥0% VAF in ≥3 patients"
+threshold_desc <- if (min_vaf > 0) {
+  paste0("≥", min_vaf, "% VAF in ≥", min_patients, " patients")
+} else {
+  paste0("≥", min_patients, " patients")
+}
+recurrent_label <- paste0("Recurrent (", threshold_desc, ")")
+
+# IDH1/IDH2 have no recurrent site at all in the panel data (every patient carries a
+# different private mutation there), so "recurrence" doesn't apply - these three
+# canonical hotspots are shown regardless of whether they were observed, per specific
+# request. Pulled from idh_mutation_vaf_table (the dedicated IDH assay) rather than the
+# panel's mutation_vaf_table, since that's what's actually sensitive enough to see them -
+# IDH1 R132H in particular is only ever called there, never in the panel data.
+# (always_include_mutations/always_include_mutations_underscore/idh_flagged_heatmap_data
+# already defined above, in the "top mutations" chunk - patient-level idh_flagged_data
+# below is the only piece that needed to wait, since Mutation_Label/Patient_ID weren't
+# added to idh_mutation_vaf_table until the "mutation vaf table" chunk.)
+idh_flagged_data <- idh_mutation_vaf_table %>%
+  filter(Mutation_Label %in% always_include_mutations)
+```
+
+### Shared plotting helpers (used by every method's heatmap/boxplot below) ###
+
+General mutations are shaded blue, the same scale used throughout this notebook. The
+three flagged IDH hotspots are always drawn from `idh_flagged_data` (the dedicated
+IDH-only assay above), regardless of which method's filter is being shown, and each gets
+its own shade of maroon - fill, outline, and jittered dots all match.
+```{r shared plotting helpers}
+idh_group_labels <- c(
+  IDH1R132C = "IDH1 R132C (flagged)",
+  IDH1R132H = "IDH1 R132H (flagged)",
+  IDH2R172K = "IDH2 R172K (flagged)"
+)
+
+idh_fill_values <- c(
+  "IDH1 R132C (flagged)" = "#eab7c2",
+  "IDH1 R132H (flagged)" = "#c97690",
+  "IDH2 R172K (flagged)" = "#8f3355"
+)
+idh_outline_values <- c(
+  "IDH1 R132C (flagged)" = "#a03a52",
+  "IDH1 R132H (flagged)" = "#7a1f3d",
+  "IDH2 R172K (flagged)" = "#4a0f21"
+)
+general_fill_color <- "#cde2fb"
+general_outline_color <- "#0d366b"
+
+# combines a method's own VAF table with the three flagged IDH1/IDH2 hotspots and plots
+# a box-and-whisker of VAF by mutation, one dot per patient. method_data needs
+# Hugo_Symbol/Mutation_Label/Patient_ID/VAF columns (mutation_vaf_table, oncokb_vaf_table,
+# etc. all qualify); method_levels is the ordered vector of that method's own mutations to
+# plot (drivers/hotspots/whatever the method selected) - the three IDH hotspots are always
+# appended even if a method didn't itself select them.
+plot_method_boxplot <- function(method_data, method_levels, general_label, title, subtitle = NULL) {
+  plotted_levels <- c(method_levels, setdiff(always_include_mutations, method_levels))
+
+  # IDH1 R132C/R132H and IDH2 R172K always come from idh_flagged_data (the dedicated
+  # IDH-only assay, more sensitive at this locus than the broad panel) - excluded here
+  # from method_data even when a method's own filter also selected one of them, so it
+  # isn't plotted twice (once from the panel/oncokb source, once from the IDH assay)
+  combined <- bind_rows(
+    method_data %>% filter(Mutation_Label %in% method_levels, !Mutation_Label %in% always_include_mutations),
+    idh_flagged_data
+  ) %>%
+    mutate(
+      Mutation_Label = factor(Mutation_Label, levels = plotted_levels),
+      Highlight_Group = case_when(
+        Mutation_Label == "IDH1R132C" ~ idh_group_labels[["IDH1R132C"]],
+        Mutation_Label == "IDH1R132H" ~ idh_group_labels[["IDH1R132H"]],
+        Mutation_Label == "IDH2R172K" ~ idh_group_labels[["IDH2R172K"]],
+        TRUE ~ general_label
+      )
+    )
+
+  fill_values <- idh_fill_values
+  fill_values[general_label] <- general_fill_color
+  outline_values <- idh_outline_values
+  outline_values[general_label] <- general_outline_color
+
+  ggplot(combined, aes(x = Mutation_Label, y = VAF, fill = Highlight_Group, color = Highlight_Group)) +
+    geom_boxplot(outlier.shape = NA, width = 0.8) +
+    geom_jitter(width = 0.18, height = 0, size = 1.5, alpha = 0.6) +  # inherits color = Highlight_Group, so dots match their box's outline color
+    scale_fill_manual(values = fill_values, name = NULL) +
+    scale_color_manual(values = outline_values, guide = "none") +
+    # drop = FALSE keeps a flagged IDH mutation visible on the axis even if it has 0 rows
+    # under this method; smaller expand pulls the outer margins in so boxes (width = 0.8,
+    # close to the full category slot) sit closer together without touching
+    scale_x_discrete(drop = FALSE, expand = expansion(add = 0.5)) +
+    labs(title = title, subtitle = subtitle, x = "Mutation", y = "VAF (%)") +
+    theme_minimal(base_size = 11) +
+    theme(
+      panel.grid = element_blank(),
+      axis.line = element_line(color = "#c3c2b7"),
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+      plot.title = element_text(face = "bold", size = 11),
+      plot.subtitle = element_text(size = 8.5),
+      legend.position = "bottom"
+    )
+}
+
+# heatmap counterpart - method_tbl needs Mutation/Tumor_Sample_Barcode/VAF; top_muts is the
+# ordered vector of mutations (Gene_AAchange format) to show. all_samples/sample_labels
+# computed earlier (in the "top mutations" chunk) - reused so every heatmap below lines up
+# on the same sample axis. The three flagged IDH hotspots are always appended, regardless
+# of whether a method's own filter selected them, sourced from idh_flagged_heatmap_data
+# (the dedicated IDH-only assay) - and excluded from method_tbl first so a mutation that
+# happens to appear in both isn't plotted twice.
+make_method_heatmap_data <- function(method_tbl, top_muts) {
+  plotted_muts <- c(top_muts, setdiff(always_include_mutations_underscore, top_muts))
+
+  bind_rows(
+    method_tbl %>% filter(Mutation %in% top_muts, !Mutation %in% always_include_mutations_underscore),
+    idh_flagged_heatmap_data
+  ) %>%
+    complete(Mutation = plotted_muts, Tumor_Sample_Barcode = all_samples) %>%
+    mutate(
+      Mutation = factor(Mutation, levels = plotted_muts),
+      Tumor_Sample_Barcode = factor(Tumor_Sample_Barcode, levels = rev(all_samples), labels = rev(sample_labels))
+    )
+}
+
+plot_method_heatmap <- function(hm_data, title) {
+  ggplot(hm_data, aes(x = Mutation, y = Tumor_Sample_Barcode, fill = VAF)) +
+    geom_tile(color = "#fcfcfb", linewidth = 0.5) +
+    scale_fill_gradientn(
+      colors = c("#cde2fb", "#6da7ec", "#256abf", "#0d366b"),
+      trans = "log1p",
+      na.value = "#e1e0d9",
+      name = "VAF (%)"
+    ) +
+    labs(title = title, x = "Mutation", y = "Sample") +
+    theme_minimal(base_size = 11) +
+    theme(
+      axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+      axis.text.y = element_text(size = 8),
+      panel.grid = element_blank(),
+      plot.title = element_text(face = "bold")
+    )
+}
+```
+
+3. plot - box-and-whisker of VAF by specific mutation, one dot per patient.
+`recurrent_mutations` (>= `min_patients` patients, no cap) was previously used directly -
+with the driver-hotspot restriction gone, that's 7,160 of 9,801 mutations, unusable as a
+plot. Capped here to the top `polyphen_top_n_boxplot` by recurrence.
+```{r vaf boxplot, fig.width=8, fig.height=5}
+polyphen_top_n_boxplot <- 30
+
+recurrent_mutations_capped <- mutation_frequency %>%
+  filter(n_patients >= min_patients) %>%
+  arrange(desc(n_patients), desc(median_vaf)) %>%
+  slice_head(n = polyphen_top_n_boxplot) %>%
+  pull(Mutation_Label)
+
+p3 <- plot_method_boxplot(
+  mutation_vaf_table, recurrent_mutations_capped, recurrent_label,
+  title = paste0("VAF distribution, PolyPhen-filtered panel (top ", polyphen_top_n_boxplot,
+                  " by recurrence, ", threshold_desc, ")"),
+  subtitle = paste(strwrap("IDH1 R132C, IDH1 R132H, IDH2 R172K added regardless of recurrence - flagged as clinically interesting, shown from the dedicated IDH-only assay rather than the panel", width = 70), collapse = "\n")
+)
+p3
+#save
+ggsave("VAF_distribution_plots/polyphen_boxplot.pdf", plot = p3, width = 8, height = 5, units = "in")
+
+```
+
+4. table of the three flagged IDH mutations by patient, from the dedicated IDH-only assay
+```{r idh mutant table}
+idh_table <- idh_mutation_vaf_table %>%
+  filter(Mutation_Label %in% always_include_mutations) %>%
+  # swap the file-ID-derived Patient_ID for the human-readable name from sample_key.txt
+  # (sample_key loaded earlier, in the "top mutations" chunk)
+  mutate(Sample = sample_key$Sample_Name[match(Patient_ID, sample_key$File_ID)]) %>%
+  select(Hugo_Symbol, Mutation_Label, Sample, VAF) %>%
+  arrange(Mutation_Label, desc(VAF))
+
+knitr::kable(idh_table, digits = 2,
+             caption = "VAF by patient for flagged IDH1/IDH2 mutations (IDH-only assay)")
+```
+
+
+### Filtering Method Comparison: Amplicon Panel List vs PolyPhen ###
+
+Two different ways of narrowing the Oncozoom panel calls down to "relevant" mutations
+have come up:
+
+1. **Amplicon panel hotspot list** - restrict to the specific single-site AA changes
+   named in `Amplicon_seq_Oncogene_panel.txt` (e.g. `TP53 R175H`, `KRAS G12D`). This is
+   what `vaf_table`/`mutation_vaf_table` were restricted to earlier in this notebook,
+   before that restriction was removed.
+2. **PolyPhen** - keep any missense call annotated `possibly_damaging` or
+   `probably_damaging` (`filter_polyphen.py`), regardless of gene or position. This is
+   what `filtered/Oncozoom_panel` (read in at the top of this notebook) is filtered to.
+
+Neither is a superset of the other:
+
+- The amplicon list only covers ~90 pre-specified sites. It catches known hotspots even
+  when PolyPhen calls them benign or has no score at all (this happens for every RAS
+  gene in the panel - PolyPhen simply isn't scored for KRAS/NRAS/HRAS hotspots - and for
+  IDH1 R132C, which PolyPhen calls "benign"). It also includes non-missense events
+  (indels, splice sites, the TERT promoter) that a PolyPhen filter can never keep, since
+  PolyPhen only scores missense substitutions. But it only matches an *exact* listed
+  site - a damaging missense call one codon away, or in a gene not on the list at all,
+  is invisible to it.
+- PolyPhen catches damaging-looking missense calls anywhere in any gene, including sites
+  never curated onto the amplicon list. But it silently drops any hotspot it has no
+  opinion on (RAS genes), calls benign (IDH1 R132C), or that isn't a missense
+  substitution in the first place (indels, splice sites, TERT promoter).
+
+The tables and plots below apply both filters to the same raw (unfiltered) Oncozoom
+panel MAF/VCF pair, so the counts are directly comparable.
+
+```{r comparison: raw panel data}
+# read the raw, unfiltered panel data fresh here so this section doesn't depend on
+# which filtered/ folder the main pipeline above happens to be pointed at
+raw_maf_files <- list.files("maf_files/Oncozoom_panel", pattern = "\\.maf(\\.gz)?$", full.names = TRUE)
+raw_maf <- merge_mafs(raw_maf_files)
+
+raw_vcf_files <- list.files("vcf_files/Oncozoom_panel", pattern = "\\.vcf(\\.gz)?$", full.names = TRUE)
+raw_vcf_af <- bind_rows(lapply(raw_vcf_files, read_vcf_af)) %>%
+  mutate(POS = as.integer(POS))
+
+raw_maf_df <- as.data.frame(raw_maf@data) %>%
+  mutate(
+    aa_change = sub("^p\\.", "", HGVSp_Short),
+    Mutation = ifelse(!is.na(aa_change) & aa_change != "" & aa_change != "?",
+                       paste(Hugo_Symbol, aa_change, sep = "_"),
+                       paste(Hugo_Symbol, HGVSc, sep = "_")),
+    Mutation_Label = paste0(Hugo_Symbol, aa_change),
+    Chromosome = as.character(Chromosome),
+    Reference_Allele = as.character(Reference_Allele),
+    Tumor_Seq_Allele2 = as.character(Tumor_Seq_Allele2),
+    Tumor_Sample_Barcode = as.character(Tumor_Sample_Barcode),
+    Patient_ID = sub("_S[0-9]+_L[0-9]+$", "", Tumor_Sample_Barcode),
+    vcf_pos = as.integer(vcf_pos),
+    PolyPhen_call = sub("\\(.*\\)$", "", PolyPhen)  # "probably_damaging(0.99)" -> "probably_damaging"
+  ) %>%
+  left_join(
+    raw_vcf_af,
+    by = c("Tumor_Sample_Barcode", "Chromosome" = "CHROM", "vcf_pos" = "POS",
+           "Reference_Allele" = "REF", "Tumor_Seq_Allele2" = "ALT")
+  ) %>%
+  mutate(VAF = 100 * vcf_AF) %>%
+  filter(!is.na(VAF))
+```
+
+Re-parse the amplicon panel hotspot list (same logic that used to live earlier in this
+notebook, before the main pipeline switched to PolyPhen-only filtering): most lines
+reduce to one unambiguous site ("TP53 R175H"); some describe a whole region instead
+("APC truncating hotspot(s)..."), use legacy cDNA notation ("BRCA1 185delAG"), or aren't
+protein-coding at all (TERT promoter). Only lines that reduce to one exact site are
+auto-matched; the rest are printed below for reference rather than guessed at.
+```{r comparison: amplicon hotspot list}
+oncogene_panel_raw <- readLines("Amplicon_seq_Oncogene_panel.txt")
+oncogene_panel_raw <- trimws(oncogene_panel_raw[nzchar(trimws(oncogene_panel_raw))])
+
+parse_hotspot_line <- function(line) {
+  clean <- gsub("\\([^)]*\\)", "", line)          # drop parenthetical asides
+  clean <- trimws(gsub("\\s+", " ", clean))
+  tokens <- strsplit(clean, " ")[[1]]
+  if (length(tokens) < 2) return(NULL)
+  gene <- tokens[1]
+  rest_tokens <- tokens[-1]
+
+  codes <- character(0)
+  for (tok in rest_tokens) {
+    if (grepl("^[A-Z][0-9]+[A-Z*]+$", tok) || grepl("^X[0-9]+_splice$", tok)) {
+      codes <- c(codes, tok)
+    } else if (grepl("^[A-Z][0-9]+[A-Z](/[A-Z])+$", tok)) {
+      # shared-position shorthand for multiple alleles, e.g. "G34R/V" -> G34R, G34V
+      m <- regmatches(tok, regexec("^([A-Z][0-9]+)([A-Z])((?:/[A-Z])+)$", tok))[[1]]
+      alts <- c(m[3], strsplit(sub("^/", "", m[4]), "/")[[1]])
+      codes <- c(codes, paste0(m[2], alts))
+    }
+  }
+  if (length(codes) == 0) return(NULL)
+  data.frame(gene = gene, code = unique(codes), raw_line = line, stringsAsFactors = FALSE)
+}
+
+parsed_hotspots <- bind_rows(lapply(oncogene_panel_raw, parse_hotspot_line))
+driver_hotspots <- unique(paste0(parsed_hotspots$gene, parsed_hotspots$code))               # matches Mutation_Label
+driver_hotspots_underscore <- unique(paste0(parsed_hotspots$gene, "_", parsed_hotspots$code)) # matches Mutation
+
+unparsed_panel_lines <- setdiff(oncogene_panel_raw, unique(parsed_hotspots$raw_line))
+cat(length(driver_hotspots), "single-site hotspots parsed from", length(oncogene_panel_raw), "panel lines;",
+    length(unparsed_panel_lines), "lines describe a gene-level/legacy-notation hotspot rather than",
+    "one exact site and are NOT applied as a filter here:\n")
+print(unparsed_panel_lines)
+```
+
+Apply each filter to the same raw data:
+```{r comparison: two vaf tables}
+vaf_table_polyphen <- raw_maf_df %>%
+  filter(PolyPhen_call %in% c("possibly_damaging", "probably_damaging")) %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label, Tumor_Sample_Barcode, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+vaf_table_hotspot <- raw_maf_df %>%
+  filter(Mutation %in% driver_hotspots_underscore) %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label, Tumor_Sample_Barcode, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+```
+
+```{r comparison: summary table}
+compare_summary <- tibble::tibble(
+  Method = c("PolyPhen (possibly/probably_damaging)", "Amplicon panel hotspot list"),
+  n_variant_calls = c(nrow(vaf_table_polyphen), nrow(vaf_table_hotspot)),
+  n_distinct_mutations = c(n_distinct(vaf_table_polyphen$Mutation), n_distinct(vaf_table_hotspot$Mutation)),
+  n_patients_with_a_hit = c(n_distinct(vaf_table_polyphen$Patient_ID), n_distinct(vaf_table_hotspot$Patient_ID))
+)
+knitr::kable(compare_summary, caption = "Filtering method comparison - both applied to the same raw Oncozoom panel data")
+
+polyphen_mutations <- unique(vaf_table_polyphen$Mutation)
+hotspot_mutations <- unique(vaf_table_hotspot$Mutation)
+
+only_hotspot <- setdiff(hotspot_mutations, polyphen_mutations)  # curated hotspots the PolyPhen filter drops
+only_polyphen <- setdiff(polyphen_mutations, hotspot_mutations) # damaging calls not on the curated list
+in_both <- intersect(polyphen_mutations, hotspot_mutations)
+
+cat(length(in_both), "mutations pass both filters;", length(only_hotspot),
+    "curated hotspots are lost by the PolyPhen filter;", length(only_polyphen),
+    "PolyPhen-damaging mutations are not on the curated hotspot list.\n")
+```
+
+```{r comparison: hotspots lost by polyphen}
+knitr::kable(
+  raw_maf_df %>%
+    filter(Mutation %in% only_hotspot) %>%
+    distinct(Hugo_Symbol, Mutation_Label, Variant_Classification, PolyPhen) %>%
+    arrange(Hugo_Symbol),
+  caption = "Curated amplicon-panel hotspots dropped by the PolyPhen filter, and why (their PolyPhen call)"
+)
+```
+
+```{r comparison: damaging calls not on list}
+knitr::kable(
+  raw_maf_df %>%
+    filter(Mutation %in% only_polyphen) %>%
+    distinct(Hugo_Symbol, Mutation_Label, Variant_Classification, PolyPhen) %>%
+    arrange(Hugo_Symbol) %>%
+    slice_head(n = 30),
+  caption = "PolyPhen-damaging mutations not on the curated hotspot list (first 30 of many)"
+)
+```
+
+Side-by-side heatmaps, same axis/color scale/sample order as the main heatmap above,
+each restricted to mutations seen in at least `compare_min_samples` samples under that
+method:
+```{r comparison: heatmaps, fig.show='hold', out.width='50%', fig.width=6, fig.height=6}
+compare_min_samples <- 2  # independent of the main heatmap's threshold above - kept low
+                           # since the amplicon list only has ~19 hotspots observed in
+                           # this cohort at all, most in a handful of samples
+
+make_top_mutations <- function(vaf_tbl, min_samples, top_n = 20) {
+  vaf_tbl %>%
+    group_by(Mutation) %>%
+    summarise(n_samples = n_distinct(Tumor_Sample_Barcode), max_vaf = max(VAF), .groups = "drop") %>%
+    filter(n_samples >= min_samples) %>%
+    arrange(desc(n_samples), desc(max_vaf)) %>%
+    slice_head(n = top_n) %>%
+    pull(Mutation)
+}
+
+# all_samples/sample_labels computed earlier (in the "top mutations" chunk) - reused here
+# so both comparison heatmaps line up on the same sample axis as the main heatmap
+make_heatmap_data <- function(vaf_tbl, top_muts) {
+  vaf_tbl %>%
+    filter(Mutation %in% top_muts) %>%
+    complete(Mutation = top_muts, Tumor_Sample_Barcode = all_samples) %>%
+    mutate(
+      Mutation = factor(Mutation, levels = top_muts),
+      Tumor_Sample_Barcode = factor(Tumor_Sample_Barcode, levels = rev(all_samples), labels = rev(sample_labels))
+    )
+}
+
+plot_compare_heatmap <- function(hm_data, title) {
+  ggplot(hm_data, aes(x = Mutation, y = Tumor_Sample_Barcode, fill = VAF)) +
+    geom_tile(color = "#fcfcfb", linewidth = 0.5) +
+    scale_fill_gradientn(colors = c("#cde2fb", "#6da7ec", "#256abf", "#0d366b"),
+                         trans = "log1p", na.value = "#e1e0d9", name = "VAF (%)") +
+    labs(title = title, x = "Mutation", y = "Sample") +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+          axis.text.y = element_text(size = 7),
+          panel.grid = element_blank(),
+          plot.title = element_text(face = "bold", size = 10))
+}
+
+top_mutations_polyphen_cmp <- make_top_mutations(vaf_table_polyphen, compare_min_samples)
+top_mutations_hotspot_cmp  <- make_top_mutations(vaf_table_hotspot, compare_min_samples)
+
+p_cmp_polyphen <- plot_compare_heatmap(
+  make_heatmap_data(vaf_table_polyphen, top_mutations_polyphen_cmp),
+  paste0("PolyPhen filter (≥", compare_min_samples, " samples, n=", length(top_mutations_polyphen_cmp), " mutations)")
+)
+p_cmp_hotspot <- plot_compare_heatmap(
+  make_heatmap_data(vaf_table_hotspot, top_mutations_hotspot_cmp),
+  paste0("Amplicon hotspot list (≥", compare_min_samples, " samples, n=", length(top_mutations_hotspot_cmp), " mutations)")
+)
+
+p_cmp_polyphen
+p_cmp_hotspot
+
+#save
+ggsave("mutation_heatmaps/compare_polyphen_heatmap.pdf", plot = p_cmp_polyphen, width = 6, height = 6, units = "in")
+ggsave("mutation_heatmaps/compare_hotspot_heatmap.pdf", plot = p_cmp_hotspot, width = 6, height = 6, units = "in")
+```
+
+Side-by-side VAF distribution boxplots. The amplicon hotspot list only has 19 mutations
+observed in total, so it's still shown as "recurrent in >= `compare_min_patients`
+patients" for consistency with the main VAF distribution plot above. The PolyPhen filter
+has 8,664 distinct mutations - far too many for a recurrence threshold alone to make
+readable - so that panel instead shows the `compare_top_n_vaf` mutations with the
+highest mean VAF:
+```{r comparison: boxplots, fig.show='hold', out.width='50%', fig.width=6, fig.height=5}
+compare_min_patients <- 3   # amplicon hotspot list panel: same recurrence bar as the main
+                             # VAF distribution plot above, for comparability
+compare_top_n_vaf <- 20     # polyphen panel: top N mutations by mean VAF, since recurrence
+                             # alone leaves far too many mutations to plot legibly
+
+make_recurrent <- function(vaf_tbl, min_patients) {
+  vaf_tbl %>%
+    group_by(Hugo_Symbol, Mutation_Label) %>%
+    summarise(n_patients = n_distinct(Patient_ID), .groups = "drop") %>%
+    filter(n_patients >= min_patients) %>%
+    pull(Mutation_Label)
+}
+
+# ranks by mean VAF (descending) rather than recurrence - used for the polyphen panel,
+# where 8,664 candidate mutations make a recurrence-only cutoff unworkable
+make_top_by_mean_vaf <- function(vaf_tbl, top_n) {
+  vaf_tbl %>%
+    group_by(Hugo_Symbol, Mutation_Label) %>%
+    summarise(mean_vaf = mean(VAF), .groups = "drop") %>%
+    arrange(desc(mean_vaf)) %>%
+    slice_head(n = top_n) %>%
+    pull(Mutation_Label)
+}
+
+plot_compare_boxplot <- function(vaf_tbl, keep_muts, title) {
+  bp_data <- vaf_tbl %>%
+    filter(Mutation_Label %in% keep_muts) %>%
+    mutate(Mutation_Label = factor(Mutation_Label, levels = keep_muts))
+  ggplot(bp_data, aes(x = Mutation_Label, y = VAF)) +
+    geom_boxplot(outlier.shape = NA, width = 0.8, fill = "#cde2fb", color = "#0d366b") +
+    geom_jitter(width = 0.18, height = 0, size = 1.5, alpha = 0.6, color = "#0d366b") +
+    labs(title = title, x = "Mutation", y = "VAF (%)") +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(), axis.line = element_line(color = "#c3c2b7"),
+          axis.text.x = element_text(angle = 45, hjust = 1),
+          plot.title = element_text(face = "bold", size = 10))
+}
+
+top_vaf_polyphen_cmp <- make_top_by_mean_vaf(vaf_table_polyphen, compare_top_n_vaf)
+recurrent_hotspot_cmp <- make_recurrent(vaf_table_hotspot, compare_min_patients)
+
+p3_cmp_polyphen <- plot_compare_boxplot(vaf_table_polyphen, top_vaf_polyphen_cmp,
+  paste0("PolyPhen filter (top ", compare_top_n_vaf, " by mean VAF)"))
+p3_cmp_hotspot <- plot_compare_boxplot(vaf_table_hotspot, recurrent_hotspot_cmp,
+  paste0("Amplicon hotspot list (≥", compare_min_patients, " patients, n=", length(recurrent_hotspot_cmp), " mutations)"))
+
+p3_cmp_polyphen
+p3_cmp_hotspot
+
+#save
+ggsave("VAF_distribution_plots/compare_polyphen_boxplot.pdf", plot = p3_cmp_polyphen, width = 6, height = 5, units = "in")
+ggsave("VAF_distribution_plots/compare_hotspot_boxplot.pdf", plot = p3_cmp_hotspot, width = 6, height = 5, units = "in")
+```
+
+**Takeaway:** the two filters are not interchangeable. The amplicon list is precise but
+incomplete for this data - RAS hotspots and IDH1 R132C, all functionally established
+drivers, have no PolyPhen support and would be invisible to a PolyPhen-only filter. The
+PolyPhen filter is broader but unsupervised - it will surface any damaging-looking
+missense call anywhere in the 27-gene panel, curated driver or not, which is why
+`only_polyphen` above is much larger than `only_hotspot`. A combined filter (PolyPhen OR
+on the curated list) would keep the driver hotspots currently lost while still
+catching damaging calls outside the pre-specified list; that's the change proposed
+earlier in this conversation but not yet made to `filter_polyphen.py`.
+
+
+### Method 1: Full Unfiltered Oncozoom Panel ###
+
+The baseline: no annotation-based filter at all, just `raw_maf_df` (built above) with a
+resolvable VAF. This is every coding and non-coding call VEP produced for the panel -
+`r n_distinct(raw_maf_df$Mutation)` distinct mutations - so both plots below need a cap
+to stay legible.
+```{r unfiltered: vaf table}
+vaf_table_unfiltered <- raw_maf_df %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label, Tumor_Sample_Barcode, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+```
+
+Heatmap, top `unfiltered_top_n` mutations by sample count:
+```{r unfiltered: heatmap, fig.width=7, fig.height=6}
+unfiltered_top_n <- 20
+unfiltered_min_heatmap_samples <- 2
+
+unfiltered_mutation_frequency <- vaf_table_unfiltered %>%
+  group_by(Mutation) %>%
+  summarise(n_samples = n_distinct(Tumor_Sample_Barcode), max_vaf = max(VAF), .groups = "drop") %>%
+  arrange(desc(n_samples), desc(max_vaf))
+
+unfiltered_top_mutations <- unfiltered_mutation_frequency %>%
+  filter(n_samples >= unfiltered_min_heatmap_samples) %>%
+  slice_head(n = unfiltered_top_n) %>%
+  pull(Mutation)
+
+p_unfiltered <- plot_method_heatmap(
+  make_method_heatmap_data(vaf_table_unfiltered, unfiltered_top_mutations),
+  paste0("Full unfiltered panel - top ", length(unfiltered_top_mutations), " mutations by sample count")
+)
+p_unfiltered
+
+#save
+ggsave("mutation_heatmaps/unfiltered_panel_heatmap.pdf", plot = p_unfiltered, width = 7, height = 6, units = "in")
+```
+
+Boxplot, top `unfiltered_top_n_boxplot` by mean VAF (recurrence alone is unusable here -
+most silent/intronic calls recur across nearly every sample):
+```{r unfiltered: boxplot, fig.width=8, fig.height=5}
+unfiltered_top_n_boxplot <- 30
+
+unfiltered_top_by_vaf <- vaf_table_unfiltered %>%
+  group_by(Mutation_Label) %>%
+  summarise(mean_vaf = mean(VAF), .groups = "drop") %>%
+  arrange(desc(mean_vaf)) %>%
+  slice_head(n = unfiltered_top_n_boxplot) %>%
+  pull(Mutation_Label)
+
+p3_unfiltered <- plot_method_boxplot(
+  vaf_table_unfiltered, unfiltered_top_by_vaf, "Unfiltered (top by mean VAF)",
+  title = paste0("VAF distribution, full unfiltered panel (top ", unfiltered_top_n_boxplot, " by mean VAF)")
+)
+p3_unfiltered
+
+#save
+ggsave("VAF_distribution_plots/unfiltered_panel_boxplot.pdf", plot = p3_unfiltered, width = 8, height = 5, units = "in")
+```
+
+
+### Method 2: Curated Hotspot List ###
+
+`vaf_table_hotspot` (built above) - the amplicon panel's ~90 pre-specified sites, applied
+to the same raw data. Only `r n_distinct(vaf_table_hotspot$Mutation)` distinct mutations
+total, so both plots show everything with no additional cap.
+```{r hotspot list: heatmap, fig.width=6, fig.height=6}
+hotspot_list_mutations <- vaf_table_hotspot %>%
+  group_by(Mutation) %>%
+  summarise(n_samples = n_distinct(Tumor_Sample_Barcode), max_vaf = max(VAF), .groups = "drop") %>%
+  arrange(desc(n_samples), desc(max_vaf)) %>%
+  pull(Mutation)
+
+p_hotspot_list <- plot_method_heatmap(
+  make_method_heatmap_data(vaf_table_hotspot, hotspot_list_mutations),
+  paste0("Curated hotspot list (n=", length(hotspot_list_mutations), " mutations)")
+)
+p_hotspot_list
+
+#save
+ggsave("mutation_heatmaps/hotspot_list_heatmap.pdf", plot = p_hotspot_list, width = 6, height = 6, units = "in")
+```
+
+```{r hotspot list: boxplot, fig.width=7, fig.height=5}
+hotspot_list_labels <- vaf_table_hotspot %>%
+  group_by(Mutation_Label) %>%
+  summarise(n_patients = n_distinct(Patient_ID), .groups = "drop") %>%
+  arrange(desc(n_patients)) %>%
+  pull(Mutation_Label)
+
+p3_hotspot_list <- plot_method_boxplot(
+  vaf_table_hotspot, hotspot_list_labels, "Curated hotspot list",
+  title = paste0("VAF distribution, curated hotspot list (n=", length(hotspot_list_labels), " mutations)")
+)
+p3_hotspot_list
+
+#save
+ggsave("VAF_distribution_plots/hotspot_list_boxplot.pdf", plot = p3_hotspot_list, width = 7, height = 5, units = "in")
+```
+
+
+### OncoKB Oncogenic Annotation Filtering ###
+
+A third method: `maf_files/Oncozoom_panel_oncokb` holds the same raw Oncozoom panel
+calls re-annotated with OncoKB, one MAF per sample, with an `ONCOGENIC` column. That
+column's observed values in this data are `Oncogenic`, `Likely Oncogenic`,
+`Likely Neutral`, `Inconclusive`, `Resistance`, and `Unknown`. This filter keeps an
+**exact match on `Oncogenic` only** (426 of the ~197,000 annotated calls, 84 distinct
+mutations) - `Likely Oncogenic` is excluded, per instruction, even though OncoKB's own
+convention usually bins the two together.
+
+Unlike the amplicon list (~90 pre-specified sites) or PolyPhen (missense-only, no
+opinion on RAS genes), OncoKB's oncogenicity call is curated per-variant and gene-role
+aware, so it catches things the other two methods individually missed earlier in this
+notebook - e.g. NRAS G12D, HRAS Q61L, and IDH1 R132C (PolyPhen calls that one benign) are
+all in this `Oncogenic` set.
+
+```{r oncokb: read maf and vcf}
+oncokb_maf_files <- list.files("maf_files/Oncozoom_panel_oncokb", pattern = "\\.maf(\\.gz)?$", full.names = TRUE)
+oncokb_maf <- merge_mafs(oncokb_maf_files)
+
+# same raw Oncozoom panel VCFs used in the comparison section above - the oncokb MAFs are
+# OncoKB annotations added to that same unfiltered variant set (row counts match), not a
+# separately filtered one
+oncokb_vcf_files <- list.files("vcf_files/Oncozoom_panel", pattern = "\\.vcf(\\.gz)?$", full.names = TRUE)
+oncokb_vcf_af <- bind_rows(lapply(oncokb_vcf_files, read_vcf_af)) %>%
+  mutate(POS = as.integer(POS))
+```
+
+```{r oncokb: filter and build vaf table}
+oncokb_maf_df <- as.data.frame(oncokb_maf@data) %>%
+  mutate(
+    aa_change = sub("^p\\.", "", HGVSp_Short),
+    Mutation = ifelse(!is.na(aa_change) & aa_change != "" & aa_change != "?",
+                       paste(Hugo_Symbol, aa_change, sep = "_"),
+                       paste(Hugo_Symbol, HGVSc, sep = "_")),
+    Mutation_Label = paste0(Hugo_Symbol, aa_change),
+    Chromosome = as.character(Chromosome),
+    Reference_Allele = as.character(Reference_Allele),
+    Tumor_Seq_Allele2 = as.character(Tumor_Seq_Allele2),
+    Tumor_Sample_Barcode = as.character(Tumor_Sample_Barcode),
+    Patient_ID = sub("_S[0-9]+_L[0-9]+$", "", Tumor_Sample_Barcode),
+    vcf_pos = as.integer(vcf_pos)
+  ) %>%
+  left_join(
+    oncokb_vcf_af,
+    by = c("Tumor_Sample_Barcode", "Chromosome" = "CHROM", "vcf_pos" = "POS",
+           "Reference_Allele" = "REF", "Tumor_Seq_Allele2" = "ALT")
+  ) %>%
+  mutate(VAF = 100 * vcf_AF) %>%
+  # exact match on "Oncogenic" only - "Likely Oncogenic" and everything else excluded
+  filter(!is.na(VAF), ONCOGENIC == "Oncogenic")
+
+# one VAF per mutation x sample/patient (max, in case a mutation was called twice)
+oncokb_vaf_table <- oncokb_maf_df %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label, Tumor_Sample_Barcode, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+cat(nrow(oncokb_vaf_table), "OncoKB-oncogenic variant calls,", n_distinct(oncokb_vaf_table$Mutation),
+    "distinct mutations, across", n_distinct(oncokb_vaf_table$Patient_ID), "patients\n")
+```
+
+Mutation heatmap, same style/color scale/sample order as the main heatmap:
+```{r oncokb: heatmap, fig.width=7, fig.height=6}
+oncokb_top_n_mutations <- 30
+oncokb_min_heatmap_samples <- 3  # OncoKB's "Oncogenic" call is itself a strict filter (84
+                                  # distinct mutations total observed), so this just breaks
+                                  # ties among what's already curated rather than filtering
+                                  # further
+
+oncokb_mutation_frequency <- oncokb_vaf_table %>%
+  group_by(Mutation) %>%
+  summarise(n_samples = n_distinct(Tumor_Sample_Barcode), max_vaf = max(VAF), .groups = "drop") %>%
+  arrange(desc(n_samples), desc(max_vaf))
+
+oncokb_top_mutations <- oncokb_mutation_frequency %>%
+  filter(n_samples >= oncokb_min_heatmap_samples) %>%
+  slice_head(n = oncokb_top_n_mutations) %>%
+  pull(Mutation)
+
+p_oncokb <- plot_method_heatmap(
+  make_method_heatmap_data(oncokb_vaf_table, oncokb_top_mutations),
+  paste0("Top ", length(oncokb_top_mutations), " OncoKB-oncogenic mutations (≥",
+         oncokb_min_heatmap_samples, " samples)")
+)
+p_oncokb
+
+#save
+ggsave("mutation_heatmaps/oncokb_oncogenic_heatmap.pdf", plot = p_oncokb, width = 7, height = 5, units = "in")
+```
+
+VAF distribution boxplot, same recurrence bar (`>= 3` patients) as the main VAF
+distribution plot above, capped to the top `oncokb_top_n_boxplot` by recurrence for
+readability:
+```{r oncokb: boxplot, fig.width=8, fig.height=5}
+oncokb_min_patients <- 3
+oncokb_top_n_boxplot <- 20
+
+oncokb_recurrence <- oncokb_vaf_table %>%
+  group_by(Hugo_Symbol, Mutation_Label) %>%
+  summarise(n_patients = n_distinct(Patient_ID), .groups = "drop") %>%
+  filter(n_patients >= oncokb_min_patients) %>%
+  arrange(desc(n_patients))
+
+oncokb_recurrent_mutations <- oncokb_recurrence %>%
+  slice_head(n = oncokb_top_n_boxplot) %>%
+  pull(Mutation_Label)
+
+p4_oncokb <- plot_method_boxplot(
+  oncokb_vaf_table, oncokb_recurrent_mutations, "OncoKB Oncogenic",
+  title = paste0("VAF distribution, OncoKB-oncogenic mutations (top ", length(oncokb_recurrent_mutations),
+                  " by recurrence, ≥", oncokb_min_patients, " patients)")
+)
+p4_oncokb
+
+#save
+ggsave("VAF_distribution_plots/oncokb_oncogenic_boxplot.pdf", plot = p4_oncokb, width = 8, height = 5, units = "in")
+```
+
+
+### OncoKB Alternate Version: VAF >= 1% Floor ###
+
+Explore how many `Oncogenic`-only mutations (from `oncokb_vaf_table` above) clear a 1%
+VAF floor in at least one sample. If that's only a handful, expand the annotation filter
+to also include `Likely Oncogenic` before applying the same floor.
+```{r oncokb alt: explore vaf floor}
+oncokb_vaf1pct_strict <- oncokb_vaf_table %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label) %>%
+  summarise(max_vaf = max(VAF), n_patients = n_distinct(Patient_ID), .groups = "drop") %>%
+  filter(max_vaf >= 1) %>%
+  arrange(desc(max_vaf))
+
+cat(nrow(oncokb_vaf1pct_strict), "of", n_distinct(oncokb_vaf_table$Mutation),
+    "Oncogenic-only mutations clear a 1% VAF floor in at least one sample.\n")
+
+knitr::kable(oncokb_vaf1pct_strict, digits = 2,
+             caption = "Oncogenic-only mutations with max VAF >= 1%")
+```
+
+Only `r nrow(oncokb_vaf1pct_strict)` mutations clear the floor under the strict
+`Oncogenic`-only filter - method 5, "OncoKB oncogenic, 1% VAF limit". Heatmap and boxplot
+below, plotted for reference even though a set this small is thin:
+```{r oncokb alt: heatmap vaf floor strict, fig.width=5, fig.height=6}
+p_oncokb_vaf1pct_strict <- plot_method_heatmap(
+  make_method_heatmap_data(oncokb_vaf_table, oncokb_vaf1pct_strict$Mutation),
+  paste0("OncoKB Oncogenic, VAF ≥ 1% (n=", nrow(oncokb_vaf1pct_strict), ")")
+)
+p_oncokb_vaf1pct_strict
+
+#save
+ggsave("mutation_heatmaps/oncokb_oncogenic_vaf1pct_heatmap.pdf", plot = p_oncokb_vaf1pct_strict, width = 4, height = 5, units = "in")
+```
+
+```{r oncokb alt: boxplot vaf floor strict, fig.width=6, fig.height=5}
+# strict Oncogenic-only, VAF >= 1% - same oncokb_vaf_table used in the main OncoKB
+# section above, just restricted to the mutations that cleared the floor in the
+# "explore vaf floor" chunk
+p4_oncokb_vaf1pct_strict <- plot_method_boxplot(
+  oncokb_vaf_table, oncokb_vaf1pct_strict$Mutation_Label, "OncoKB Oncogenic (VAF ≥ 1%)",
+  title = paste0("VAF distribution \nOncoKB Oncogenic-only mutations \n(VAF ≥ 1%, n=",
+                  nrow(oncokb_vaf1pct_strict), ")")
+) +
+  # condensed for the 4x4in save below - the default bottom legend (up to 4 entries:
+  # the general blue group plus all 3 IDH maroon shades) runs off a canvas this small
+  # on one row, so wrap it to 2 rows and shrink the keys/text/spacing to fit
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme(
+    legend.text = element_text(size = 8),
+    legend.key.size = unit(0.4, "cm"),
+    legend.spacing.x = unit(0.05, "cm"),
+    legend.spacing.y = unit(0.05, "cm"),
+    legend.box.spacing = unit(0.05, "cm"),
+    legend.margin = margin(0, 0, 0, 0)
+  )
+p4_oncokb_vaf1pct_strict
+
+#save
+ggsave("VAF_distribution_plots/oncokb_oncogenic_vaf1pct_boxplot.pdf", plot = p4_oncokb_vaf1pct_strict, width = 4, height = 4, units = "in")
+```
+
+`r nrow(oncokb_vaf1pct_strict)` mutations is too few for a useful heatmap, and thin even
+for the boxplot above. Expanding to `Oncogenic` + `Likely Oncogenic` and reapplying the
+same floor gives a fuller set - 53 mutations, which is too many, so this is capped to the
+top 20 mutations present in the most samples:
+```{r oncokb alt: expanded annotation + vaf floor}
+# same construction as "oncokb: filter and build vaf table" above, but ONCOGENIC is
+# allowed to be "Oncogenic" OR "Likely Oncogenic" this time
+oncokb_maf_df_expanded <- as.data.frame(oncokb_maf@data) %>%
+  mutate(
+    aa_change = sub("^p\\.", "", HGVSp_Short),
+    Mutation = ifelse(!is.na(aa_change) & aa_change != "" & aa_change != "?",
+                       paste(Hugo_Symbol, aa_change, sep = "_"),
+                       paste(Hugo_Symbol, HGVSc, sep = "_")),
+    Mutation_Label = paste0(Hugo_Symbol, aa_change),
+    Chromosome = as.character(Chromosome),
+    Reference_Allele = as.character(Reference_Allele),
+    Tumor_Seq_Allele2 = as.character(Tumor_Seq_Allele2),
+    Tumor_Sample_Barcode = as.character(Tumor_Sample_Barcode),
+    Patient_ID = sub("_S[0-9]+_L[0-9]+$", "", Tumor_Sample_Barcode),
+    vcf_pos = as.integer(vcf_pos)
+  ) %>%
+  left_join(
+    oncokb_vcf_af,
+    by = c("Tumor_Sample_Barcode", "Chromosome" = "CHROM", "vcf_pos" = "POS",
+           "Reference_Allele" = "REF", "Tumor_Seq_Allele2" = "ALT")
+  ) %>%
+  mutate(VAF = 100 * vcf_AF) %>%
+  filter(!is.na(VAF), ONCOGENIC %in% c("Oncogenic", "Likely Oncogenic"))
+
+oncokb_vaf_table_expanded <- oncokb_maf_df_expanded %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label, Tumor_Sample_Barcode, Patient_ID) %>%
+  summarise(VAF = max(VAF), .groups = "drop")
+
+# selection for this alternate version is the 1% VAF floor, same as the strict version
+# above, capped to the top N mutations present in the most samples - the VAF floor alone
+# left 53 mutations, too many to plot legibly
+oncokb_vaf1pct_top_n <- 20
+
+oncokb_vaf1pct_expanded_all <- oncokb_vaf_table_expanded %>%
+  group_by(Mutation, Hugo_Symbol, Mutation_Label) %>%
+  summarise(max_vaf = max(VAF), n_samples = n_distinct(Tumor_Sample_Barcode),
+            n_patients = n_distinct(Patient_ID), .groups = "drop") %>%
+  filter(max_vaf >= 1) %>%
+  arrange(desc(max_vaf))
+
+oncokb_vaf1pct_expanded <- oncokb_vaf1pct_expanded_all %>%
+  arrange(desc(n_samples), desc(max_vaf)) %>%
+  slice_head(n = oncokb_vaf1pct_top_n)
+
+oncokb_vaf1pct_mutations <- oncokb_vaf1pct_expanded %>% pull(Mutation)
+
+cat(nrow(oncokb_vaf1pct_expanded_all), "of", n_distinct(oncokb_vaf_table_expanded$Mutation),
+    "Oncogenic + Likely Oncogenic mutations clear a 1% VAF floor in at least one sample;",
+    "showing the top", nrow(oncokb_vaf1pct_expanded), "of those by sample count.\n")
+```
+
+Heatmap, same style/color scale/sample order as the main heatmap, restricted to the top
+`r oncokb_vaf1pct_top_n` mutations (by sample count) that clear the 1% VAF floor:
+```{r oncokb alt: heatmap vaf floor, fig.width=10, fig.height=6}
+p_oncokb_vaf1pct <- plot_method_heatmap(
+  make_method_heatmap_data(oncokb_vaf_table_expanded, oncokb_vaf1pct_mutations),
+  paste0("OncoKB Oncogenic + Likely Oncogenic mutations \nVAF ≥ 1%, top ",
+         oncokb_vaf1pct_top_n, " by sample count (n=", length(oncokb_vaf1pct_mutations), ")")
+)
+p_oncokb_vaf1pct
+
+#save
+ggsave("mutation_heatmaps/oncokb_likely_oncogenic_vaf1pct_top20samples_heatmap.pdf", plot = p_oncokb_vaf1pct, width = 8, height = 6, units = "in")
+```
+
+VAF distribution boxplot for the same mutation set, x-axis ordered by descending max VAF
+(selection above is still by sample count - this only reorders the same 20 mutations for
+display):
+```{r oncokb alt: boxplot vaf floor, fig.width=10, fig.height=5}
+oncokb_vaf1pct_expanded_by_vaf <- oncokb_vaf1pct_expanded %>% arrange(desc(max_vaf))
+
+p4_oncokb_vaf1pct <- plot_method_boxplot(
+  oncokb_vaf_table_expanded, oncokb_vaf1pct_expanded_by_vaf$Mutation_Label,
+  "OncoKB Oncogenic + Likely Oncogenic (VAF ≥ 1%)",
+  title = paste0("VAF distribution, OncoKB Oncogenic + Likely Oncogenic mutations (VAF ≥ 1%, top ",
+                  oncokb_vaf1pct_top_n, " by sample count, n=", length(oncokb_vaf1pct_mutations), ")")
+)
+p4_oncokb_vaf1pct
+
+#save
+ggsave("VAF_distribution_plots/oncokb_likely_oncogenic_vaf1pct_top20samples_boxplot.pdf", plot = p4_oncokb_vaf1pct, width = 10, height = 5, units = "in")
+```
+
+
