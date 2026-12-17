@@ -11,41 +11,73 @@ background-error and QC analyses.
 
 ```
 .
-├── final_IDH_analysis.slurm        # final IDH hotspot calling (all sets)
+├── final_IDH_analysis.slurm        # MAIN SCRIPT final IDH hotspot calling script
 ├── final_IDH_results_tables.py     # builds the final per-sample results tables
 ├── local_oncokb_annotate.sh        # OncoKB annotation of panel MAFs
-├── make_oncokb_clinical_file.py    # sample -> OncoTree code file for OncoKB
+├── make_oncokb_clinical_file.py    # generates OncoTree code file for using OncoKB
 ├── lookup_mutation_vaf.R           # coordinates + VAF for a list of protein changes
-├── mutation_coordinates_lookup.md  # notes: coordinates for extra driver hotspots
-├── BLAST_scripts/                  # read-level BLAST check for IDH mutant sequences
+├── mutation_coordinates_lookup.md  # find genomic coordinates for extra driver hotspots
+├── BLAST_scripts/                  # Alternative methodology: uses BLAST to look for IDH mutant reads
 ├── QC_scripts/                     # FastQC, coverage, PolyPhen filter, mate concordance
 ├── generating_figures/             # report figures, SBS96 profiles, sequence logos, Table S1
-└── troubleshooting/                # whole-panel LoFreq runs and comparisons with the earlier calls
+└── troubleshooting/                # testing and comparisons with collaborator results
 ```
 
 ## Workflow overview
 
+The main script of this repository is `final_IDH_analysis.slurm` which runs mapping (bowtie2) through LoFreq and bcftools mpileup to identify low frequency IDH mutations. All other scripts are accessory scripts that are modular and add additional functions.
+
 ```
-FASTQ (Admira amplicon sets 1-3, WES tumor/normal)
+FASTQ (Admira Cleanplex oncozoom amplicon seq)
   │
-  ├─► troubleshooting/LoFreq_redo_old_set{1,2}_amplicon.slurm
-  │     fastp (merge pairs) → bowtie2 → LoFreq + bcftools mpileup → bam-readcount → vcf2maf
-  │     → whole-panel VCFs/MAFs, IDH 20 bp-window calls, per-base read counts
-  │          │
-  │          ├─► QC_scripts/filter_polyphen.py → local_oncokb_annotate.sh
-  │          ├─► lookup_mutation_vaf.R
-  │          └─► generating_figures/ (report figures, SBS96, sequence logos)
+  ├─► initial QC (FastQC)
   │
   ├─► final_IDH_analysis.slurm → final_IDH_results_tables.py
   │     merged reads only, LoFreq + bcftools at the IDH hotspot bases only
   │          └─► generating_figures/make_updated_sup_table1.py  (Supplemental Table S1)
   │
-  ├─► QC_scripts/idh_paired_realign.slurm → idh_mate_concordance.py
+  ├─► optional post alignment QC: QC_scripts/idh_paired_realign.slurm → idh_mate_concordance.py
   │     unmerged paired-end realignment; checks whether R1 and R2 agree at each hotspot
   │
   └─► BLAST_scripts/ (Step1 → Step2 → Step3)
         exact-match counts of mutant vs wild-type 37-mer sequences in raw reads
 ```
+
+## Requirements
+
+Tools: fastp, bowtie2, samtools, bcftools, LoFreq, bam-readcount,
+vcf2maf + VEP (GRCh38 cache), FastQC, BLAST+ (`blastn`, `makeblastdb`), GNU parallel.
+Reference: GRCh38 (no-alt analysis set) bowtie2 index and FASTA.
+
+**Conda env** The conda environment for this project can be recreated from LoFreq_env.yaml. Any software not included in the env is loaded from Alpine through module load <tool> and is listed in the script where it is needed.
+
+**Cluster jobs.** These were written for the CU Alpine HPC SLURM scheduler. 
+
+**Python 3.** pandas is not needed. Third-party packages are `pysam`, `scipy` (mate
+concordance) and `openpyxl` (Table S1).
+
+**R.** dplyr, tidyr, data.table, ggplot2, patchwork, vcfR, maftools, ggseqlogo,
+MutationalPatterns, GenomicRanges, BSgenome.Hsapiens.UCSC.hg38.
+
+**OncoKB.** `local_oncokb_annotate.sh` uses
+[oncokb/oncokb-annotator](https://github.com/oncokb/oncokb-annotator), which is not
+included. Clone it into the project root and install its requirements:
+
+```bash
+git clone https://github.com/oncokb/oncokb-annotator tools/oncokb-annotator
+python3 -m venv tools/oncokb-annotator/.venv
+tools/oncokb-annotator/.venv/bin/pip install \
+    -r tools/oncokb-annotator/requirements/common.txt \
+    -r tools/oncokb-annotator/requirements/pip3.txt
+```
+
+It also needs an OncoKB API token (`export ONCOKB_API_TOKEN=...`); this token is free for academics but requires an application form and approval. Tokens are private and individual, not included with this repository. (More information can be found here)[https://www.oncokb.org/api-docs].
+
+
+## Important notes
+
+The number of genomic sites to look for impacts the LoFreq significance score since it adjusts for the number of tests performed. Historically, the script has been run with just the IDH mutant loci (`IDH_hotspots_hg38.bed`) and then for the entire amplicon panel (`hg38_OncoZoom_Panel.clean.bed`).
+
 
 ## Scripts
 
@@ -116,55 +148,16 @@ scripts check the re-run against those VCFs, which they expect in `collaborator_
 | `compare_collaborator_vaf.R` | Compares VAFs from the panel re-run with the earlier raw and filtered panel VCFs (run after `lookup_mutation_vaf.R`). |
 | `filter_comparison_hotspots.R` | Restricts that comparison to the curated driver-hotspot list. |
 
-## Requirements
 
-**Cluster jobs.** These were written for the CU Alpine SLURM cluster (`module load` and
-conda environments). Tools: fastp, bowtie2, samtools, bcftools, LoFreq, bam-readcount,
-vcf2maf + VEP (GRCh38 cache), FastQC, BLAST+ (`blastn`, `makeblastdb`), GNU parallel.
-Reference: GRCh38 (no-alt analysis set) bowtie2 index and FASTA.
+## Before running!
 
-**Python 3.** pandas is not needed. Third-party packages are `pysam`, `scipy` (mate
-concordance) and `openpyxl` (Table S1).
-
-**R.** dplyr, tidyr, data.table, ggplot2, patchwork, vcfR, maftools, ggseqlogo,
-MutationalPatterns, GenomicRanges, BSgenome.Hsapiens.UCSC.hg38.
-
-**OncoKB.** `local_oncokb_annotate.sh` uses
-[oncokb/oncokb-annotator](https://github.com/oncokb/oncokb-annotator), which is not
-included. Clone it into the project root and install its requirements:
-
-```bash
-git clone https://github.com/oncokb/oncokb-annotator tools/oncokb-annotator
-python3 -m venv tools/oncokb-annotator/.venv
-tools/oncokb-annotator/.venv/bin/pip install \
-    -r tools/oncokb-annotator/requirements/common.txt \
-    -r tools/oncokb-annotator/requirements/pip3.txt
-```
-
-It also needs an OncoKB API token (`export ONCOKB_API_TOKEN=...`); never commit the token.
-
-## Running the scripts
-
-- **Folder layout.** Clone this repository as a folder named `scripts/` inside the
-  project root (the folder that holds the data):
-
-  ```bash
-  git clone <this repo> scripts
-  ```
-
-  Local scripts (R, Rmd, Python, `local_oncokb_annotate.sh`) are then run **from the
-  project root**, e.g. `python3 scripts/troubleshooting/compare_vs_collaborator.py`.
-  They read inputs by relative path, e.g. `vcf_files/`, `maf_files/`,
-  `bam-readcount/`, `sample_key.txt`, `Angiosarcoma sample key.csv`,
-  `IDH_hotspots_hg38_key.tsv`. The SBS96 notebooks switch to the project root
-  automatically when knitted from `generating_figures/`.
-- **Edit cluster paths first.** The SLURM scripts contain cluster paths
+- **Download scripts** Download the main script (`final_IDH_analysis.slurm`) or clone this repository as a folder named `scripts/` inside the project root (the folder that holds the data)
+- **Edit file paths and sbatch headers.** The SLURM scripts contain cluster paths
   (`/scratch/alpine/$USER/...`, `/projects/$USER/...`, `/pl/active/...`), account and
   partition names, and array sizes for this dataset. Change them to match your system
   and sample count.
-- **Inputs not included here:** sequencing data, VCF/MAF outputs, sample keys, the panel
-  BED (`hg38_OncoZoom_Panel.clean.bed`) and the IDH position/window BEDs
-  (`IDH_hotspots_hg38.bed`, `IDH_mut_20bp_windows.bed`, `IDH_positions.txt`).
+  Also adjust the #SBATCH headers as needed to match array size, log output path and personal email for alerts as needed.
+- **Inputs not included here:** sequencing data, oncoKB API token, and sample keys.
 
 Typical order: whole-panel LoFreq runs → final IDH run → results tables → QC and BLAST
 checks → annotation → figures and Table S1.
