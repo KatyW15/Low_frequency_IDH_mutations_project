@@ -5,8 +5,6 @@ targeted amplicon sequencing (OncoZoom / CleanPlex panel) of angiosarcomas and o
 vascular tumors, with independent confirmation by read-level BLAST and a set of
 background-error and QC analyses.
 
-> **Citation:** _add the paper reference / DOI here once available._
-
 ## Contents
 
 ```
